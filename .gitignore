@@ -1,0 +1,10 @@
+__pycache__/
+.env*
+!.env.example
+data/
+*.wav
+*.mp3
+*.sops.*
+*.tfstate*
+*.log
+.DS_Store

@@ -1,0 +1,57 @@
+# hive settings for a typical web app (copy to the repo root as .hive.toml).
+# All names, URLs and paths here are examples.
+[project]
+name = "acme-app"
+base = "main"
+branch_prefix = "hive/"
+cap = 3                  # three dev stacks fit on one machine
+guard_cap = 2
+model = "opus"
+
+[commands]
+setup = "make setup"
+test = "make check"      # the gate: a worker cannot finish while this is red
+test_timeout = 3600
+stack_down = "make dev-down"
+
+[ports]
+env = "ACME_PORT_BASE"
+min = 20000
+max = 29900
+step = 100
+reserved = [20700]       # the main dev stack
+probe_offsets = [0, 1, 2, 3]  # web, api, db, queue above the base
+
+[quota]
+min_remaining = 15
+
+[gate]
+max_red_stops = 5
+
+[review]
+# The report flags PRs that touch these, so a human always looks at them.
+high_risk = ["db/migrations/*", "src/auth/**", "*billing*", "*secret*", "api/*.yaml"]
+
+secret_paths = ["~/.config/acme/dev.env"]
+
+[preview]
+start = 'make dev SLUG="pv-$HIVE_PREVIEW_SLOT"'
+stop = 'make dev-down SLUG="pv-$HIVE_PREVIEW_SLOT"'
+timeout = 1200
+idle_hours = 48
+env = { APP_URL = "{url}" }
+[[preview.slots]]
+name = "p1"
+url = "https://p1.preview.example.com"
+port = 21000
+[[preview.slots]]
+name = "p2"
+url = "https://p2.preview.example.com"
+port = 21100
+
+[lanes.contracts]        # API schemas and migrations: one open PR at a time
+serial = true
+
+[[never]]
+pattern = '(cat|less|head|tail|grep|rg|cp|base64)\b[^|;&]*dev\.env'
+reason = "secret files are never read or copied"

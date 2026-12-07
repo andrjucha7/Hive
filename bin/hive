@@ -1,0 +1,1176 @@
+#!/usr/bin/env python3
+"""hive: a queen session plans, workers build slices in parallel, a guard reviews.
+
+Run `hive help` for the commands. State lives in ~/.hive/state/<project>/,
+worktrees in ~/.hive/worktrees/<project>/<slice>/. The project's own settings
+come from .hive.toml at its repository root; settings that differ per machine
+go in ~/.hive/projects/<project>.toml, which wins over .hive.toml.
+"""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - older Pythons on a Mac
+    import tomli as tomllib  # type: ignore
+
+HIVE_HOME = Path(os.environ.get("HIVE_HOME", Path.home() / ".hive"))
+HIVE_ROOT = Path(__file__).resolve().parent.parent
+PROMPTS = HIVE_ROOT / "prompts"
+EXIT_QUEUED = 75  # same meaning as firstmate: not now, try again later
+
+DEFAULTS = {
+    "project": {"base": "main", "branch_prefix": "hive/", "cap": 3, "guard_cap": 2},
+    "commands": {"setup": "", "test": "", "test_timeout": 3600, "stack_down": ""},
+    "ports": {"env": "", "min": 20000, "max": 29900, "step": 100, "reserved": [], "probe_offsets": [0]},
+    "quota": {"min_remaining": 15},
+    "gate": {"max_red_stops": 5},
+    "review": {"high_risk": [], "report_extra": "", "screens_branch": "hive-screens"},
+    "preview": {"start": "", "stop": "", "timeout": 900, "idle_hours": 48, "env": {}, "slots": []},
+    "lanes": {},
+    "never": [],
+}
+
+FINISHED = {"merged", "closed", "cleaned"}
+
+
+# ---------------------------------------------------------------- helpers
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"hive: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(cmd, cwd=None, check=True, capture=True, env=None, timeout=None) -> subprocess.CompletedProcess:
+    if isinstance(cmd, str):
+        cmd = ["bash", "-c", cmd]
+    res = subprocess.run(cmd, cwd=cwd, text=True, capture_output=capture, env=env, timeout=timeout)
+    if check and res.returncode != 0:
+        die(f"command failed ({res.returncode}): {' '.join(cmd)}\n{(res.stderr or '').strip()}")
+    return res
+
+
+def git(*args, cwd=None, check=True) -> str:
+    return run(["git", *args], cwd=cwd, check=check).stdout.strip()
+
+
+def merge(base: dict, extra: dict) -> dict:
+    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+# ---------------------------------------------------------------- project
+
+class Project:
+    def __init__(self, main: Path):
+        self.main = main
+        cfg_file = main / ".hive.toml"
+        if not cfg_file.exists():
+            die(f"no .hive.toml in {main} (run `hive init` there first)")
+        with cfg_file.open("rb") as fh:
+            self.cfg = merge(DEFAULTS, tomllib.load(fh))
+        self.name = slug(self.cfg["project"].get("name") or main.name)
+        # Settings that differ per machine (preview slots, ports, tools) live
+        # outside the repo, in $HIVE_HOME/projects/<name>.toml, and win.
+        self.cfg_files = [str(cfg_file)]
+        local = HIVE_HOME / "projects" / f"{self.name}.toml"
+        if local.exists():
+            with local.open("rb") as fh:
+                self.cfg = merge(self.cfg, tomllib.load(fh))
+            self.cfg_files.append(str(local))
+        p = self.cfg["project"]
+        self.base = p["base"]
+        self.prefix = p["branch_prefix"]
+        self.state_dir = HIVE_HOME / "state" / self.name
+        self.wt_root = HIVE_HOME / "worktrees" / self.name
+        (self.state_dir / "slices").mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def find() -> "Project":
+        env_main = os.environ.get("HIVE_MAIN")
+        if env_main:
+            return Project(Path(env_main))
+        top = run(["git", "rev-parse", "--show-toplevel"], check=False).stdout.strip()
+        if not top:
+            die("not inside a git repository")
+        top_p = Path(top)
+        if (top_p / ".hive.toml").exists():
+            return Project(top_p)
+        common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        return Project(common.parent)
+
+    # -- slice state
+    def slice_dir(self, sid: str) -> Path:
+        d = self.state_dir / "slices" / sid
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def load(self, sid: str) -> dict:
+        f = self.state_dir / "slices" / sid / "state.json"
+        return json.loads(f.read_text()) if f.exists() else {}
+
+    def save(self, sid: str, st: dict) -> None:
+        st["updated_at"] = now()
+        f = self.slice_dir(sid) / "state.json"
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, indent=2) + "\n")
+        tmp.replace(f)
+        self.log(f"{sid}: status={st.get('status')}")
+
+    def slices(self) -> dict[str, dict]:
+        out = {}
+        for d in sorted((self.state_dir / "slices").iterdir()):
+            if (d / "state.json").exists():
+                out[d.name] = json.loads((d / "state.json").read_text())
+        return out
+
+    def log(self, line: str) -> None:
+        with (self.state_dir / "events.log").open("a") as fh:
+            fh.write(f"{now()} {line}\n")
+
+    def queen(self) -> str | None:
+        f = self.state_dir / "queen.json"
+        return json.loads(f.read_text()).get("terminal") if f.exists() else None
+
+    def repo_slug(self) -> str:
+        r = self.cfg["project"].get("repo")
+        if r:
+            return r
+        url = git("remote", "get-url", "origin", cwd=self.main)
+        m = re.search(r"github\.com[:/](.+?)(\.git)?$", url)
+        if not m:
+            die(f"cannot read the GitHub repo from origin ({url}); set project.repo")
+        return m.group(1)
+
+
+# ---------------------------------------------------------------- herdr
+
+def hc(*args, check=True) -> subprocess.CompletedProcess:
+    return run(["hc", *args], check=check)
+
+
+def live_terminals() -> dict[str, dict]:
+    res = hc("ls", "--json", check=False)
+    if res.returncode != 0:
+        return {}
+    data = json.loads(res.stdout or "{}")
+    return {t["address"]: t for t in data.get("terminals", [])}
+
+
+def term_info(addr: str | None) -> dict | None:
+    if not addr:
+        return None
+    res = hc("get", addr, "--json", check=False)
+    if res.returncode != 0:
+        return None
+    t = json.loads(res.stdout)
+    return t if t.get("state") == "live" else None
+
+
+def notify(addr: str | None, text: str) -> bool:
+    """Type a one-line note into a live terminal (the queen or a worker)."""
+    if not addr or not term_info(addr):
+        return False
+    return hc("send", addr, text, check=False).returncode == 0
+
+
+QUEEN_GONE = ("the queen's terminal {t} is gone. In the queen's tab run `hive queen --here` "
+              "(or start a new queen with `hive queen -r`); then `hive inbox` shows the missed messages.")
+
+
+def notify_queen(pr: "Project", text: str) -> bool:
+    """Send a note to the queen. If her terminal is gone, keep it in queen-inbox.md and say so loudly."""
+    if notify(pr.queen(), text):
+        return True
+    with (pr.state_dir / "queen-inbox.md").open("a") as fh:
+        fh.write(f"{now()} {text}\n")
+    pr.log(f"queen unreachable, kept in inbox: {text[:120]}")
+    print("hive: WARNING: " + QUEEN_GONE.format(t=pr.queen() or "(none)"), file=sys.stderr)
+    return False
+
+
+# ---------------------------------------------------------------- quota
+
+def quota_remaining() -> int | None:
+    res = run(["quota-axi", "--provider", "claude", "--json", "--max-age", "5m"], check=False)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout)
+        prov = next(p for p in data["providers"] if p["provider"] == "claude")
+        eff = prov["quotaSemantics"]["effectiveAvailability"]
+        vals = [e["effectivePercentRemaining"] for e in eff if e.get("scope") == "all_models"]
+        return int(min(vals)) if vals else None
+    except (KeyError, StopIteration, ValueError, json.JSONDecodeError):
+        return None
+
+
+# ---------------------------------------------------------------- ports
+
+def port_free(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(0.2)
+        return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+def allocate_port(pr: Project, sid: str) -> int | None:
+    pc = pr.cfg["ports"]
+    if not pc.get("env"):
+        return None
+    st = pr.load(sid)
+    if st.get("port"):
+        return st["port"]
+    taken = {s.get("port") for s in pr.slices().values() if s.get("status") not in FINISHED}
+    taken |= set(pc.get("reserved", []))
+    taken |= {int(s["port"]) for s in pr.cfg["preview"]["slots"] if s.get("port")}
+    start = int(hashlib.sha1(sid.encode()).hexdigest(), 16)
+    span = (pc["max"] - pc["min"]) // pc["step"] + 1
+    for i in range(span):
+        port = pc["min"] + ((start + i) % span) * pc["step"]
+        if port in taken:
+            continue
+        if all(port_free(port + off) for off in pc["probe_offsets"]):
+            return port
+    die("no free port base left")
+
+
+# ---------------------------------------------------------------- prompts
+
+def prompt_file(pr: Project, role: str) -> Path:
+    """The role's prompt plus the shared rules for text the founder reads."""
+    out = pr.state_dir / "prompts" / f"{role}.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text((PROMPTS / f"{role}.md").read_text().rstrip() + "\n\n" + (PROMPTS / "writing.md").read_text())
+    return out
+
+
+# ---------------------------------------------------------------- settings
+
+def hook_cmd(sub: str) -> str:
+    return f"{shlex.quote(str(Path(__file__).resolve()))} hook {sub}"
+
+
+def worker_settings(pr: Project) -> dict:
+    tt = int(pr.cfg["commands"]["test_timeout"])
+    deny = [f"Read({p})" for p in pr.cfg.get("secret_paths", [])]
+    return {
+        "permissions": {"deny": deny},
+        "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 10}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": hook_cmd("stop"), "timeout": tt + 120}]}],
+        },
+    }
+
+
+def queen_settings(pr: Project) -> dict:
+    deny = [f"Read({p})" for p in pr.cfg.get("secret_paths", [])]
+    return {
+        "permissions": {"deny": deny},
+        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 10}]}]},
+    }
+
+
+# ---------------------------------------------------------------- commands
+
+def ensure_watcher(pr: Project) -> str | None:
+    """Start `hive watch` in its own Herdr terminal unless one already runs for this project."""
+    res = hc("ls", "--json", "--label", f"hive.project={pr.name}", check=False)
+    for t in json.loads(res.stdout or "{}").get("terminals", []) if res.returncode == 0 else []:
+        info = term_info(t["address"]) or {}
+        if info.get("labels", {}).get("hive.role") == "watch":
+            return t["address"]
+    res = hc("run", "--bg", "--json", "--name", f"{pr.name[:20]}-watch", "--cwd", str(pr.main),
+             "--no-parent", "--label", f"hive.project={pr.name}", "--label", "hive.role=watch",
+             "env", f"HIVE_MAIN={pr.main}", str(Path(__file__).resolve()), "watch", check=False)
+    if res.returncode != 0:
+        print(f"hive: could not start the watcher: {res.stderr.strip()}", file=sys.stderr)
+        return None
+    return json.loads(res.stdout).get("address")
+
+
+def register_queen(pr: "Project") -> str:
+    term = os.environ.get("HC_TERMINAL_ID")
+    if not term:
+        die("start the queen inside a Herdr tab (it needs Herdr to run workers)")
+    (pr.state_dir / "queen.json").write_text(json.dumps({"terminal": term, "started_at": now()}) + "\n")
+    hc("label", term, f"hive.project={pr.name}", "hive.role=queen", check=False)
+    ensure_watcher(pr)
+    return term
+
+
+def cmd_queen(args: list[str]) -> None:
+    pr = Project.find()
+    if Path.cwd().resolve() != pr.main.resolve():
+        os.chdir(pr.main)
+    if "--here" in args:
+        # A queen session resumed without hive (plain `claude -r`): point hive's messages at this
+        # terminal. The queen's settings (safety hook) cannot be loaded after the fact.
+        term = register_queen(pr)
+        pr.log(f"queen registered here ({term})")
+        print(f"queen is now {term}; messages from workers, guards and the watcher come here.")
+        if os.environ.get("HIVE_ROLE") != "queen":
+            print("WARNING: this session was not started by hive, so the queen's safety hook is off. "
+                  "When convenient, exit and run `hive queen -r` in this tab.")
+        n = inbox_count(pr)
+        if n:
+            print(f"{n} missed message(s): run `hive inbox`.")
+        return
+    register_queen(pr)
+    settings = pr.state_dir / "queen-settings.json"
+    settings.write_text(json.dumps(queen_settings(pr), indent=2))
+    env = dict(os.environ, HIVE_PROJECT=pr.name, HIVE_MAIN=str(pr.main), HIVE_ROLE="queen")
+    argv = ["claude", "--permission-mode", "auto",
+            "--append-system-prompt-file", str(prompt_file(pr, "queen")),
+            "--settings", str(settings), "-n", f"queen-{pr.name}"]
+    model = pr.cfg["project"].get("model")
+    if model:
+        argv += ["--model", model]
+    argv += args or ["hive: start. Rebuild your picture (hive status, open PRs, BUILD-PLAN) and tell me where we are."]
+    pr.log("queen started")
+    os.execvpe("claude", argv, env)
+
+
+def inbox_count(pr: "Project") -> int:
+    f = pr.state_dir / "queen-inbox.md"
+    return len(f.read_text().splitlines()) if f.exists() else 0
+
+
+def cmd_inbox(args: list[str]) -> None:
+    """Print the messages the queen missed while her terminal was gone, then empty the inbox."""
+    pr = Project.find()
+    f = pr.state_dir / "queen-inbox.md"
+    if not f.exists() or not f.read_text().strip():
+        print("no missed messages")
+        return
+    print(f.read_text().rstrip())
+    if "--keep" not in args:
+        f.write_text("")
+
+
+def cmd_init(args: list[str]) -> None:
+    top = Path(git("rev-parse", "--show-toplevel"))
+    f = top / ".hive.toml"
+    if f.exists():
+        die(f"{f} exists already")
+    f.write_text((HIVE_ROOT / "templates" / "hive.toml").read_text().replace("NAME", top.name))
+    print(f"wrote {f}; fill in the commands, then run `hive` in a Herdr tab")
+
+
+def parse_opts(args: list[str], spec: dict[str, bool]) -> tuple[dict, list[str]]:
+    """spec: option name -> takes a value. Returns (opts, positionals)."""
+    opts, pos, i = {}, [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--") and a[2:].split("=")[0] in spec:
+            key = a[2:].split("=")[0]
+            if spec[key]:
+                if "=" in a:
+                    opts[key] = a.split("=", 1)[1]
+                else:
+                    i += 1
+                    if i >= len(args):
+                        die(f"--{key} needs a value")
+                    opts[key] = args[i]
+            else:
+                opts[key] = True
+        else:
+            pos.append(a)
+        i += 1
+    return opts, pos
+
+
+def cmd_spawn(args: list[str]) -> None:
+    o, pos = parse_opts(args, {"role": True, "task": True, "task-file": True, "base": True,
+                               "after": True, "lane": True, "force": False})
+    if len(pos) != 1:
+        die("usage: hive spawn <slice> [--role worker|guard] [--task-file F | --task TEXT] "
+            "[--after S1,S2] [--lane NAME] [--base BRANCH] [--force]")
+    pr = Project.find()
+    sid = slug(pos[0])
+    role = o.get("role", "worker")
+    if role not in ("worker", "guard"):
+        die("--role is worker or guard")
+    st = pr.load(sid) or {"slice": sid, "created_at": now()}
+    if st.get("status") in FINISHED:
+        die(f"{sid} is {st['status']}; nothing to spawn")
+    if "after" in o:
+        st["after"] = [slug(x) for x in o["after"].split(",") if x.strip()]
+    if "lane" in o:
+        st["lane"] = o["lane"]
+    st.setdefault("base", o.get("base", pr.base))
+    st.setdefault("branch", f"{pr.prefix}{sid}")
+    st.setdefault("worktree", str(pr.wt_root / sid))
+    sd = pr.slice_dir(sid)
+
+    if "task-file" in o:
+        (sd / "brief.md").write_text(Path(o["task-file"]).read_text())
+    elif "task" in o:
+        (sd / "brief.md").write_text(o["task"] + "\n")
+    if role == "worker" and not (sd / "brief.md").exists():
+        die(f"{sid} has no brief; pass --task-file or --task")
+
+    others = {k: v for k, v in pr.slices().items() if k != sid}
+    live = live_terminals()
+
+    def queue(reason: str) -> None:
+        st["status"] = "queued"
+        st["queued_reason"] = reason
+        pr.save(sid, st)
+        print(f"queued: {sid} ({reason})")
+        sys.exit(EXIT_QUEUED)
+
+    # dependencies: every slice it waits for must be merged
+    waiting = [d for d in st.get("after", []) if pr.load(d).get("status") != "merged"]
+    if waiting and not o.get("force"):
+        queue("waits for " + ", ".join(waiting))
+    # serial lanes: one open slice per lane
+    lane = st.get("lane")
+    if lane and lane in pr.cfg["lanes"] and pr.cfg["lanes"][lane].get("serial", True):
+        busy = [k for k, v in others.items() if v.get("lane") == lane and v.get("status") not in FINISHED | {"queued"}]
+        if busy and not o.get("force"):
+            queue(f"lane {lane} is busy with {', '.join(busy)}")
+    # capacity
+    cap_key = "cap" if role == "worker" else "guard_cap"
+    running = [k for k, v in others.items() if v.get("role") == role and v.get("terminal") in live]
+    if len(running) >= int(pr.cfg["project"][cap_key]) and not o.get("force"):
+        queue(f"{len(running)} {role}s already running ({', '.join(running)})")
+    # quota
+    left = quota_remaining()
+    floor = int(pr.cfg["quota"]["min_remaining"])
+    if left is not None and left < floor and not o.get("force"):
+        queue(f"usage limit: {left}% left, floor is {floor}%")
+
+    # worktree
+    wt = Path(st["worktree"])
+    if not wt.exists():
+        git("fetch", "--quiet", "origin", st["base"], cwd=pr.main)
+        exists = run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{st['branch']}"],
+                     cwd=pr.main, check=False).returncode == 0
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        if exists:
+            git("worktree", "add", str(wt), st["branch"], cwd=pr.main)
+        else:
+            git("worktree", "add", "-b", st["branch"], str(wt), f"origin/{st['base']}", cwd=pr.main)
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt))
+    excl = common / "info" / "exclude"
+    excl.parent.mkdir(exist_ok=True)
+    if ".claude/settings.local.json" not in (excl.read_text() if excl.exists() else ""):
+        with excl.open("a") as fh:
+            fh.write("\n.claude/settings.local.json\n")
+    (wt / ".claude").mkdir(exist_ok=True)
+    (wt / ".claude" / "settings.local.json").write_text(json.dumps(worker_settings(pr), indent=2) + "\n")
+
+    port = allocate_port(pr, sid)
+    if port:
+        st["port"] = port
+
+    # an earlier session on this slice ends first (the guard replaces the worker)
+    if st.get("terminal") in live:
+        hc("kill", st["terminal"], check=False)
+
+    env = {"HIVE_PROJECT": pr.name, "HIVE_MAIN": str(pr.main), "HIVE_SLICE": sid, "HIVE_ROLE": role}
+    if port:
+        env[pr.cfg["ports"]["env"]] = str(port)
+    bugs = sd / "bugs.md"
+    if role == "worker" and st.get("bugs_open"):
+        first = (f"hive worker for slice {sid}. The founder tested the preview and found bugs: {bugs}. "
+                 f"Fix the open ones test-first, then update your summary. Brief: {sd / 'brief.md'}. "
+                 f"Branch {st['branch']}, base origin/{st['base']}.")
+    elif role == "worker":
+        first = (f"hive worker for slice {sid}. Your brief is {sd / 'brief.md'}; read it and build the slice. "
+                 f"Branch {st['branch']}, base origin/{st['base']}.")
+    else:
+        first = (f"hive guard for slice {sid}. Review the range origin/{st['base']}...HEAD with /rev, "
+                 f"then push this branch and open its PR as your instructions say. Brief: {sd / 'brief.md'}. "
+                 f"The worker's summary: {sd / 'summary.md'}.")
+        if bugs.exists():
+            first += (f" The founder reported bugs ({bugs}): check each fix on the preview, "
+                      f"then update the existing PR #{st.get('pr')} body.")
+    claude = ["claude", "--permission-mode", "auto", "--append-system-prompt-file", str(prompt_file(pr, role)),
+              "-n", f"{role}-{sid}"]
+    model = pr.cfg["project"].get("model")
+    if model:
+        claude += ["--model", model]
+    claude.append(first)
+    setup = pr.cfg["commands"].get("setup") if role == "worker" else ""
+    script = (f"{setup} || echo 'hive: setup failed, the session starts anyway'; " if setup else "") \
+        + "exec " + shlex.join(claude)
+    name = f"{pr.name[:8]}-{sid}-{role[0]}"[:32]
+    argv = ["run", "--bg", "--json", "--name", name, "--cwd", str(wt), "--outlive-parent",
+            "--label", f"hive.project={pr.name}", "--label", f"hive.slice={sid}", "--label", f"hive.role={role}"]
+    queen = pr.queen()
+    if queen and term_info(queen):
+        argv += ["--parent", queen]
+    argv += ["env", *[f"{k}={v}" for k, v in env.items()], "bash", "-lc", script]
+    res = hc(*argv)
+    addr = json.loads(res.stdout).get("address")
+    st.update({"role": role, "terminal": addr, "status": "building" if role == "worker" else "reviewing",
+               "started_at": now()})
+    st.pop("queued_reason", None)
+    pr.save(sid, st)
+    print(json.dumps({"slice": sid, "role": role, "terminal": addr, "branch": st["branch"],
+                      "worktree": str(wt), "port": port}))
+
+
+def cmd_set(args: list[str]) -> None:
+    if len(args) < 2:
+        die("usage: hive set <slice> key=value ...   (lists: after=a,b)")
+    pr = Project.find()
+    sid = slug(args[0])
+    st = pr.load(sid) or {"slice": sid, "created_at": now(), "status": "planned"}
+    for kv in args[1:]:
+        k, _, v = kv.partition("=")
+        if k == "after":
+            st[k] = [slug(x) for x in v.split(",") if x.strip()]
+        elif v == "":
+            st.pop(k, None)
+        else:
+            st[k] = v
+    pr.save(sid, st)
+    print(json.dumps(st, indent=2))
+
+
+def current_slice(pr: Project) -> tuple[str, dict]:
+    sid = os.environ.get("HIVE_SLICE")
+    if not sid:
+        die("HIVE_SLICE is not set; this command runs inside a hive worker or guard")
+    return sid, pr.load(sid)
+
+
+def cmd_ask(args: list[str]) -> None:
+    if not args:
+        die('usage: hive ask "<question>"   (blocks only what depends on the answer)')
+    pr = Project.find()
+    sid, st = current_slice(pr)
+    q = " ".join(args).strip()
+    with (pr.slice_dir(sid) / "question.md").open("a") as fh:
+        fh.write(f"## {now()} ({st.get('role')})\n\n{q}\n\n")
+    st["question"] = q
+    pr.save(sid, st)
+    sent = notify_queen(pr, f"[hive] question from {sid}: {q}")
+    print("question recorded" + ("; the queen has it" if sent else "; the queen is not reachable, it waits in her `hive inbox`")
+          + ". Carry on with work the answer does not block; stop when nothing is left.")
+
+
+def cmd_answer(args: list[str]) -> None:
+    if len(args) < 2:
+        die('usage: hive answer <slice> "<answer>"')
+    pr = Project.find()
+    sid = slug(args[0])
+    st = pr.load(sid)
+    a = " ".join(args[1:]).strip()
+    sd = pr.slice_dir(sid)
+    q = sd / "question.md"
+    with (sd / "answers.md").open("a") as fh:
+        fh.write((q.read_text() if q.exists() else "") + f"**Answer ({now()}):** {a}\n\n")
+    q.unlink(missing_ok=True)
+    st.pop("question", None)
+    if st.get("status") == "red":  # the answer unblocks a slice that had given up
+        st["status"] = "building" if st.get("role") == "worker" else "reviewing"
+        st["red_stops"] = 0
+    pr.save(sid, st)
+    if notify(st.get("terminal"), f"[hive] answer from the founder: {a}"):
+        print(f"answer sent to {sid}")
+    else:
+        print(f"answer saved; {sid} has no live session, it reads answers.md when it restarts")
+
+
+def cmd_done(args: list[str]) -> None:
+    o, _ = parse_opts(args, {"summary": True, "report": True, "pr": True, "red": False})
+    pr = Project.find()
+    sid, st = current_slice(pr)
+    sd = pr.slice_dir(sid)
+    if (sd / "question.md").exists() and st.get("role") == "worker" and not o.get("red"):
+        print("note: a question is still open; the queen relays it before the guard starts")
+    if st.get("role") == "guard" and ("report" not in o or "summary" not in o):
+        die("the guard finishes with --summary <short report> --report <full PR body> --pr <number or url>")
+    if st.get("role") != "guard" and not o.get("red") and "summary" not in o:
+        die("the worker finishes with --summary <file>: What you can do now, Try it, What you can't click")
+    if "summary" in o:
+        (sd / "summary.md").write_text(Path(o["summary"]).read_text())
+    if st.get("role") == "guard":
+        (sd / "report.md").write_text(Path(o["report"]).read_text())
+        if "pr" in o:
+            m = re.search(r"(\d+)$", o["pr"].rstrip("/"))
+            st["pr"] = int(m.group(1)) if m else o["pr"]
+        st["status"] = "pr-open" if st.get("pr") else "reviewed"
+    else:
+        st["status"] = "red" if o.get("red") else "built"
+        if not o.get("red"):
+            st.pop("bugs_open", None)
+    st["done_at"] = now()
+    pr.save(sid, st)
+    notify_queen(pr, f"[hive] {sid}: {st['status']} ({st.get('role')} finished)")
+    print(f"{sid} is {st['status']}; end your turn now")
+
+
+def pr_view(repo: str, number) -> dict:
+    res = run(["gh", "pr", "view", str(number), "-R", repo, "--json",
+               "number,url,state,mergedAt,isDraft,additions,deletions,changedFiles,files,statusCheckRollup,headRefName"],
+              check=False)
+    return json.loads(res.stdout) if res.returncode == 0 else {}
+
+
+def cmd_status(args: list[str]) -> None:
+    pr = Project.find()
+    live = live_terminals()
+    rows = []
+    for sid, st in pr.slices().items():
+        t = live.get(st.get("terminal") or "")
+        tstat = (t or {}).get("status")
+        if isinstance(tstat, dict):
+            tstat = tstat.get("state")
+        rows.append({
+            "slice": sid, "status": st.get("status"), "role": st.get("role"),
+            "session": f"{st.get('terminal')}:{tstat}" if t else "-",
+            "pr": st.get("pr") or "-", "after": ",".join(st.get("after", [])) or "-",
+            "lane": st.get("lane") or "-", "question": "yes" if st.get("question") else "-",
+            "preview": (st.get("preview") or {}).get("url", "-"),
+            "note": st.get("queued_reason", ""),
+        })
+    if "--json" in args:
+        print(json.dumps({"project": pr.name, "queen": pr.queen(), "queen_live": pr.queen() in live,
+                          "queen_inbox": inbox_count(pr), "quota_left": quota_remaining(),
+                          "slices": rows}, indent=2))
+        return
+    left = quota_remaining()
+    q = pr.queen()
+    qlive = bool(q and q in live)
+    print(f"project {pr.name} · queen {q or '-'}{'' if qlive else ' (GONE)'} · usage left {left if left is not None else '?'}%")
+    if not qlive:
+        print("WARNING: " + QUEEN_GONE.format(t=q or "(none)"))
+    n = inbox_count(pr)
+    if n:
+        print(f"{n} missed message(s) for the queen: run `hive inbox`.")
+    if not rows:
+        print("no slices yet")
+        return
+    cols = ["slice", "status", "role", "session", "pr", "preview", "after", "lane", "question", "note"]
+    widths = {c: max(len(c), *(len(str(r[c])) for r in rows)) for c in cols}
+    print("  ".join(c.ljust(widths[c]) for c in cols))
+    for r in rows:
+        print("  ".join(str(r[c]).ljust(widths[c]) for c in cols))
+
+
+def cmd_report(args: list[str]) -> None:
+    if len(args) != 1:
+        die("usage: hive report <slice>")
+    pr = Project.find()
+    sid = slug(args[0])
+    st = pr.load(sid)
+    if not st:
+        die(f"unknown slice {sid}")
+    sd = pr.slice_dir(sid)
+    out = [f"# {sid}", f"- branch: {st.get('branch')} (base {st.get('base')})", f"- status: {st.get('status')}"]
+    info = pr_view(pr.repo_slug(), st["pr"]) if st.get("pr") else {}
+    files = [f["path"] for f in info.get("files", [])]
+    if not files and st.get("worktree") and Path(st["worktree"]).exists():
+        files = git("diff", "--name-only", f"origin/{st.get('base')}...HEAD", cwd=st["worktree"], check=False).split()
+    if info:
+        checks = info.get("statusCheckRollup") or []
+        bad = [c.get("name") for c in checks if (c.get("conclusion") or c.get("state")) not in ("SUCCESS", "NEUTRAL", "SKIPPED", None)]
+        pending = [c.get("name") for c in checks if c.get("status") not in (None, "COMPLETED")]
+        out += [f"- PR: {info['url']} ({info['state']}{', draft' if info.get('isDraft') else ''})",
+                f"- size: {info['changedFiles']} files, +{info['additions']} −{info['deletions']}",
+                f"- CI: {len(checks)} checks; failing: {', '.join(bad) or 'none'}; running: {', '.join(pending) or 'none'}"]
+    risky = sorted({f for f in files for pat in pr.cfg["review"]["high_risk"] if fnmatch.fnmatch(f, pat)})
+    out.append("- high-risk paths (your review required): " + (", ".join(risky) if risky else "none"))
+    out.append(f"- last local test run: {st.get('last_test', 'never')}")
+    pv = st.get("preview")
+    out.append(f"- preview: {pv['url']} (slot {pv['slot']})" if pv else "- preview: not running")
+    if st.get("bugs"):
+        out.append(f"- bugs you reported: {st['bugs']} ({'open' if st.get('bugs_open') else 'fixed, check again'})")
+    if st.get("question"):
+        out.append(f"- OPEN QUESTION: {st['question']}")
+    if (sd / "summary.md").exists():
+        out += ["", (sd / "summary.md").read_text().strip()]
+    if (sd / "report.md").exists():
+        out += ["", f"Full report with screenshots: {'the PR description' if st.get('pr') else sd / 'report.md'}"
+                    f" (copy at {sd / 'report.md'})"]
+    if (sd / "answers.md").exists():
+        out += ["", "## Decisions taken during the slice", "", (sd / "answers.md").read_text().strip()]
+    print("\n".join(out))
+
+
+def cmd_watch(args: list[str]) -> None:
+    o, _ = parse_opts(args, {"interval": True, "once": False})
+    pr = Project.find()
+    repo = pr.repo_slug()
+    interval = int(o.get("interval", 60))
+    print(f"hive watch: {pr.name} ({repo}), every {interval}s")
+    while True:
+        for sid, st in pr.slices().items():
+            if st.get("preview") and preview_idle(pr, st):
+                preview_stop(pr, sid)
+                msg = (f"[hive] preview of {sid} stopped after {pr.cfg['preview']['idle_hours']} h idle; "
+                       f"`hive preview start {sid}` brings it back")
+                print(msg, flush=True)
+                notify_queen(pr, msg)
+            st = pr.load(sid)
+            if not st.get("pr") or st.get("status") in FINISHED:
+                continue
+            info = pr_view(repo, st["pr"])
+            state = info.get("state")
+            if state == "MERGED":
+                st["status"] = "merged"
+                st["merged_at"] = info.get("mergedAt")
+                pr.save(sid, st)
+                msg = f"[hive] merged: {sid} (#{st['pr']}). Clean it up and start what waited for it."
+            elif state == "CLOSED":
+                st["status"] = "closed"
+                pr.save(sid, st)
+                msg = f"[hive] closed without merge: {sid} (#{st['pr']})"
+            else:
+                continue
+            if st.get("preview"):
+                preview_stop(pr, sid)
+            print(msg, flush=True)
+            notify_queen(pr, msg)
+        if o.get("once"):
+            return
+        time.sleep(interval)
+
+
+def cmd_cleanup(args: list[str]) -> None:
+    o, pos = parse_opts(args, {"force": False})
+    if len(pos) != 1:
+        die("usage: hive cleanup <slice> [--force]")
+    pr = Project.find()
+    sid = slug(pos[0])
+    st = pr.load(sid)
+    if not st:
+        die(f"unknown slice {sid}")
+    if st.get("status") not in ("merged", "closed") and not o.get("force"):
+        die(f"{sid} is {st.get('status')}, not merged or closed (use --force to throw it away)")
+    if st.get("terminal") and term_info(st["terminal"]):
+        hc("kill", st["terminal"], check=False)
+    if st.get("preview"):
+        preview_stop(pr, sid)
+        st = pr.load(sid)
+    wt = Path(st.get("worktree", ""))
+    if wt.exists():
+        down = pr.cfg["commands"].get("stack_down")
+        if down and st.get("port"):
+            env = dict(os.environ, **{pr.cfg["ports"]["env"]: str(st["port"])})
+            run(down, cwd=wt, check=False, env=env, timeout=300)
+        (wt / ".claude" / "settings.local.json").unlink(missing_ok=True)
+        dirty = git("status", "--porcelain", cwd=wt, check=False)
+        if dirty and not o.get("force"):
+            die(f"{wt} has uncommitted changes; look at them, then rerun with --force")
+        git("worktree", "remove", *(["--force"] if o.get("force") else []), str(wt), cwd=pr.main)
+    if st.get("status") == "merged":
+        git("branch", "-D", st["branch"], cwd=pr.main, check=False)
+    st["status"] = "cleaned" if st.get("status") == "merged" else st.get("status")
+    st["cleaned_at"] = now()
+    pr.save(sid, st)
+    print(f"{sid} cleaned up")
+
+
+# ---------------------------------------------------------------- previews
+
+def preview_env(pr: Project, sid: str, slot: dict) -> dict:
+    pc = pr.cfg["preview"]
+    subs = {"slice": sid, "slot": slot["name"], "port": str(slot.get("port", "")), "url": slot.get("url", "")}
+    env = dict(os.environ, HIVE_SLICE=sid, HIVE_PREVIEW_SLOT=slot["name"], HIVE_PREVIEW_URL=slot.get("url", ""))
+    if slot.get("port") and pr.cfg["ports"].get("env"):
+        env[pr.cfg["ports"]["env"]] = str(slot["port"])
+    for k, v in pc.get("env", {}).items():
+        env[k] = str(v).format(**subs)
+    return env
+
+
+def preview_run(pr: Project, sid: str, which: str, slot: dict) -> subprocess.CompletedProcess | None:
+    cmd = pr.cfg["preview"].get(which)
+    if not cmd:
+        return None
+    wt = pr.load(sid).get("worktree")
+    cwd = wt if wt and Path(wt).exists() else pr.main
+    try:
+        return run(cmd, cwd=cwd, check=False, env=preview_env(pr, sid, slot),
+                   timeout=int(pr.cfg["preview"]["timeout"]))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"`{which}` timed out")
+
+
+def preview_idle(pr: Project, st: dict) -> bool:
+    touched = (st.get("preview") or {}).get("touched_at")
+    if not touched:
+        return False
+    age = datetime.now(timezone.utc) - datetime.strptime(touched, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return age.total_seconds() > float(pr.cfg["preview"]["idle_hours"]) * 3600
+
+
+def preview_stop(pr: Project, sid: str) -> None:
+    st = pr.load(sid)
+    pv = st.pop("preview", None)
+    if not pv:
+        return
+    slot = next((s for s in pr.cfg["preview"]["slots"] if s["name"] == pv["slot"]), pv | {"name": pv["slot"]})
+    res = preview_run(pr, sid, "stop", slot)
+    if res is not None and res.returncode != 0:
+        print(f"hive: stopping the preview of {sid} failed: {(res.stderr or res.stdout).strip()[-500:]}",
+              file=sys.stderr)
+    pr.save(sid, st)
+    pr.log(f"{sid}: preview {pv['slot']} stopped")
+
+
+def cmd_preview(args: list[str]) -> None:
+    usage = "usage: hive preview start [<slice>] | stop <slice> | list"
+    if not args:
+        die(usage)
+    pr = Project.find()
+    pc = pr.cfg["preview"]
+    sub, rest = args[0], args[1:]
+    if sub == "list":
+        held = {s["preview"]["slot"]: k for k, s in pr.slices().items() if s.get("preview")}
+        for slot in pc["slots"]:
+            print(f"{slot['name']}  {slot.get('url', '-')}  {held.get(slot['name'], 'free')}")
+        return
+    sid = slug(rest[0]) if rest else os.environ.get("HIVE_SLICE")
+    if sub not in ("start", "stop") or not sid:
+        die(usage)
+    st = pr.load(sid)
+    if not st:
+        die(f"unknown slice {sid}")
+    if sub == "stop":
+        preview_stop(pr, sid)
+        print(f"preview of {sid} stopped")
+        return
+    if not pc["slots"] or not pc.get("start"):
+        die("this project has no previews; set [preview] start and [[preview.slots]] in .hive.toml or this machine's config")
+    if st.get("status") in FINISHED:
+        die(f"{sid} is {st['status']}; no preview")
+    mine = (st.get("preview") or {}).get("slot")
+    held = {s["preview"]["slot"]: k for k, s in pr.slices().items()
+            if s.get("preview") and k != sid and s.get("status") not in FINISHED}
+    slot = next((s for s in pc["slots"] if s["name"] == mine), None) \
+        or next((s for s in pc["slots"] if s["name"] not in held), None)
+    if not slot:
+        print("all preview slots are busy: " + ", ".join(f"{k} ({v})" for k, v in held.items())
+              + ". Stop one with `hive preview stop <slice>`, or wait.")
+        sys.exit(EXIT_QUEUED)
+    res = preview_run(pr, sid, "start", slot)
+    if res.returncode != 0:
+        die(f"the preview start command failed (exit {res.returncode}):\n"
+            + "\n".join(((res.stdout or "") + (res.stderr or "")).strip().splitlines()[-40:]))
+    st = pr.load(sid)
+    old = st.get("preview") or {}
+    st["preview"] = {"slot": slot["name"], "url": slot.get("url", ""), "port": slot.get("port"),
+                     "started_at": old.get("started_at", now()), "touched_at": now()}
+    pr.save(sid, st)
+    print(f"preview of {sid}: {slot.get('url', '')} (slot {slot['name']})")
+
+
+# ---------------------------------------------------------------- screenshots
+
+def cmd_screens(args: list[str]) -> None:
+    if not args:
+        die("usage: hive screens <image> ...   (guard: puts screenshots on the screens branch for the PR)")
+    pr = Project.find()
+    sid, _ = current_slice(pr)
+    files = [Path(a) for a in args]
+    for f in files:
+        if not f.is_file():
+            die(f"no such file: {f}")
+    branch = pr.cfg["review"]["screens_branch"]
+    repo = pr.repo_slug()
+    idx = pr.slice_dir(sid) / "screens.index"
+    env = dict(os.environ, GIT_INDEX_FILE=str(idx))
+    for attempt in range(4):
+        remote = git("ls-remote", "origin", f"refs/heads/{branch}", cwd=pr.main, check=False).split()
+        parent = remote[0] if remote else None
+        idx.unlink(missing_ok=True)
+        if parent:
+            git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/hive/screens", cwd=pr.main)
+            run(["git", "read-tree", parent], cwd=pr.main, env=env)
+        else:
+            run(["git", "read-tree", "--empty"], cwd=pr.main, env=env)
+        for f in files:
+            blob = git("hash-object", "-w", str(f.resolve()), cwd=pr.main)
+            run(["git", "update-index", "--add", "--cacheinfo", f"100644,{blob},{sid}/{f.name}"], cwd=pr.main, env=env)
+        tree = run(["git", "write-tree"], cwd=pr.main, env=env).stdout.strip()
+        commit = git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", f"hive screens: {sid}",
+                     cwd=pr.main)
+        res = run(["git", "push", "-q", "origin", f"{commit}:refs/heads/{branch}"], cwd=pr.main, check=False)
+        if res.returncode == 0:
+            break
+        time.sleep(1 + attempt)
+    else:
+        die(f"could not push the screenshots to {branch}: {res.stderr.strip()}")
+    idx.unlink(missing_ok=True)
+    for f in files:
+        print(f"![{f.stem}](https://github.com/{repo}/blob/{branch}/{sid}/{f.name}?raw=true)")
+
+
+# ---------------------------------------------------------------- founder feedback
+
+def cmd_bug(args: list[str]) -> None:
+    if len(args) < 2:
+        die('usage: hive bug <slice> "<what you saw>"   (queen: sends the slice back to a worker)')
+    pr = Project.find()
+    sid = slug(args[0])
+    st = pr.load(sid)
+    if not st:
+        die(f"unknown slice {sid}")
+    if st.get("status") in FINISHED:
+        die(f"{sid} is {st['status']}; start a new slice for this bug")
+    n = int(st.get("bugs", 0)) + 1
+    with (pr.slice_dir(sid) / "bugs.md").open("a") as fh:
+        fh.write(f"## Bug {n} ({now()})\n\n{' '.join(args[1:]).strip()}\n\n")
+    st.update({"bugs": n, "bugs_open": True})
+    pr.save(sid, st)
+    cmd_spawn([sid, "--role", "worker"])
+
+
+def cmd_config(args: list[str]) -> None:
+    pr = Project.find()
+    print(json.dumps({"files": pr.cfg_files, "config": pr.cfg}, indent=2))
+
+
+def cmd_quota(args: list[str]) -> None:
+    left = quota_remaining()
+    print("usage left: unknown" if left is None else f"usage left: {left}%")
+
+
+# ---------------------------------------------------------------- hooks
+
+GENERIC_NEVER = [
+    (r"\bgh(-axi)?\s+pr\s+merge\b", "merging is the founder's job"),
+    (r"\bgh(-axi)?\s+repo\s+(edit|delete|rename|archive|create|transfer)\b", "no repository settings changes"),
+    (r"\bgh(-axi)?\s+(secret|variable|ruleset|workflow\s+(enable|disable))\b", "no GitHub settings changes"),
+    (r"\bgh(-axi)?\s+release\b", "releases are the founder's job"),
+    (r"\bgit\s+stash\s*($|[;&|])", "no bare git stash; use git stash push -m <message> or a commit"),
+    (r"\b(pkill|killall)\b", "no pkill/killall; stop your own process by PID or use the project's stop command"),
+    (r"--no-sandbox\b", "never run Chrome with --no-sandbox"),
+    (r"\bgit\s+add\s+(-A|--all|\.(\s|$)|-u\b)", "stage explicit paths only"),
+    (r"\bgit\s+commit\s+[^\n]*(-a\b|--all\b|-am\b)", "stage explicit paths only"),
+    (r"\bprettier\b", "no prettier"),
+    (r"\bgit\s+(reset\s+--hard\s+origin/main|checkout\s+main\b|switch\s+main\b)", "stay on your own branch"),
+    (r"\bgit\s+merge(\s|$)", "rebase onto origin/main instead of merging; merging to main is the founder's job"),
+]
+
+
+def check_gh_api(seg: str) -> str | None:
+    if not re.search(r"\bgh\s+api\b", seg):
+        return None
+    method = re.search(r"(?:-X|--method)\s*=?\s*([A-Za-z]+)", seg)
+    if method and method.group(1).upper() != "GET":
+        return "gh api writes are not allowed (no settings or merge changes through the API)"
+    if not method and re.search(r"\s(-f|-F|--field|--raw-field|--input)\b", seg):
+        return "gh api with fields is a write; not allowed"
+    return None
+
+
+def check_push(seg: str, own: str | None) -> str | None:
+    m = re.search(r"\bgit\s+((?:-C\s+\S+\s+)?)push\b(.*)", seg)
+    if not m:
+        return None
+    if not own:
+        return "only workers and the guard push, and only their own branch"
+    try:
+        toks = shlex.split(m.group(2), posix=True) if m.group(2).strip() else []
+    except ValueError:
+        return "could not read this git push command; write it on one line without odd quoting"
+    flags = [t for t in toks if t.startswith("-")]
+    pos = [t for t in toks if not t.startswith("-")]
+    for f in flags:
+        if f in ("-f", "--force", "--mirror", "--all", "--tags", "--delete", "-d", "--prune") or f.startswith("--force="):
+            return f"git push {f} is not allowed (use --force-with-lease on your own branch after a rebase)"
+    refspecs = pos[1:]
+    if not refspecs:
+        cur = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+        return None if cur == own else f"you are on {cur}; push only {own}"
+    for r in refspecs:
+        if r.startswith("+") or r.startswith(":"):
+            return "deleting or force-updating remote refs is not allowed"
+        src, _, dst = r.partition(":")
+        dst = dst or src
+        if dst == "HEAD":
+            dst = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+        dst = dst.removeprefix("refs/heads/")
+        if dst != own:
+            return f"push only your own branch {own} (not {dst})"
+    return None
+
+
+def split_segments(cmd: str) -> list[str]:
+    return [s.strip() for s in re.split(r"&&|\|\||;|\n|\|", cmd) if s.strip()]
+
+
+def hook_pretool() -> None:
+    data = json.load(sys.stdin)
+    if data.get("tool_name") != "Bash":
+        sys.exit(0)
+    cmd = (data.get("tool_input") or {}).get("command", "")
+    try:
+        pr = Project.find()
+        project_never = [(n["pattern"], n.get("reason", "project rule")) for n in pr.cfg.get("never", [])]
+        own = pr.load(os.environ["HIVE_SLICE"]).get("branch") if os.environ.get("HIVE_SLICE") else None
+    except SystemExit:
+        project_never, own = [], None
+    problems = []
+    for pat, why in GENERIC_NEVER + project_never:
+        if why and re.search(pat, cmd):
+            problems.append(why)
+    for seg in split_segments(cmd):
+        for check in (check_gh_api(seg), check_push(seg, own)):
+            if check:
+                problems.append(check)
+    if problems:
+        print("hive blocked this command: " + "; ".join(dict.fromkeys(problems)), file=sys.stderr)
+        sys.exit(2)
+    sys.exit(0)
+
+
+def fingerprint(wt: Path) -> str:
+    h = hashlib.sha256()
+    h.update(git("rev-parse", "HEAD", cwd=wt).encode())
+    h.update(run(["git", "diff", "HEAD"], cwd=wt, check=False).stdout.encode())
+    h.update(git("ls-files", "--others", "--exclude-standard", cwd=wt, check=False).encode())
+    return h.hexdigest()
+
+
+def hook_stop() -> None:
+    data = json.load(sys.stdin)
+    role = os.environ.get("HIVE_ROLE")
+    sid = os.environ.get("HIVE_SLICE")
+    if role not in ("worker", "guard") or not sid:
+        sys.exit(0)
+    pr = Project.find()
+    st = pr.load(sid)
+    sd = pr.slice_dir(sid)
+    if (sd / "question.md").exists():
+        sys.exit(0)  # waiting on the founder is a legitimate stop
+    if st.get("status") == "red":
+        sys.exit(0)  # gave up and said so with `hive done --red`
+    wt = Path(st.get("worktree") or data.get("cwd") or ".")
+    base = f"origin/{st.get('base', pr.base)}"
+    committed = run(["git", "diff", "--quiet", f"{base}...HEAD"], cwd=wt, check=False).returncode != 0
+    dirty = bool(git("status", "--porcelain", cwd=wt, check=False))
+    if not committed and not dirty:
+        sys.exit(0)  # nothing built yet
+    test = pr.cfg["commands"].get("test")
+    if not test:
+        sys.exit(0)
+    fp = fingerprint(wt)
+    if st.get("green_fp") == fp:
+        sys.exit(0)
+    env = dict(os.environ)
+    if st.get("port") and pr.cfg["ports"].get("env"):
+        env[pr.cfg["ports"]["env"]] = str(st["port"])
+    log = sd / "test.log"
+    t0 = time.time()
+    try:
+        res = subprocess.run(["bash", "-c", test], cwd=wt, env=env, text=True, capture_output=True,
+                             timeout=int(pr.cfg["commands"]["test_timeout"]))
+        code, output = res.returncode, (res.stdout or "") + (res.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        code, output = 124, f"{e.stdout or ''}{e.stderr or ''}\n(timed out)"
+    log.write_text(output)
+    took = int(time.time() - t0)
+    st = pr.load(sid)
+    if code == 0:
+        st.update({"green_fp": fp, "red_stops": 0, "last_test": f"pass {now()} ({took}s)"})
+        pr.save(sid, st)
+        sys.exit(0)
+    st["red_stops"] = int(st.get("red_stops", 0)) + 1
+    st["last_test"] = f"FAIL {now()} ({took}s, exit {code})"
+    pr.save(sid, st)
+    limit = int(pr.cfg["gate"]["max_red_stops"])
+    if st["red_stops"] >= limit:
+        st["status"] = "red"
+        pr.save(sid, st)
+        notify_queen(pr, f"[hive] {sid}: tests still red after {limit} tries; the {role} stopped. "
+                         f"Log: {log}")
+        sys.exit(0)
+    tail = "\n".join(output.strip().splitlines()[-60:])
+    print(f"hive: `{test}` is red (exit {code}); you cannot finish yet. Fix it, or `hive ask` if blocked. "
+          f"Full log: {log}\n\n{tail}", file=sys.stderr)
+    sys.exit(2)
+
+
+# ---------------------------------------------------------------- main
+
+HELP = """hive: queen + workers + guard on Herdr
+
+  hive                       start the queen for this repo (inside a Herdr tab)
+  hive -r | hive queen -r    start the queen and resume an earlier queen conversation (claude flags pass through)
+  hive queen --here          queen resumed without hive: send hive's messages to this terminal
+  hive inbox [--keep]        queen: messages missed while her terminal was gone (then emptied)
+  hive init                  write a .hive.toml template into this repo
+  hive status [--json]       slices, sessions, PRs, open questions, usage left
+  hive spawn <slice> ...     start a worker (or --role guard) in the slice's worktree
+  hive set <slice> k=v ...   plan or correct a slice's state (after=a,b lane=x status=planned)
+  hive ask "<question>"      worker/guard: send a question to the founder through the queen
+  hive answer <slice> "<a>"  queen: send the founder's answer to the slice's session
+  hive done --summary F      worker: finished (or --red: gave up)
+  hive done --summary F --report F --pr N   guard: short report, full PR body, PR number
+  hive report <slice>        the short report for the founder: preview, Try it, review in short
+  hive preview start [<s>]   start (or restart) the slice's preview on a free slot
+  hive preview stop <s> | list
+  hive screens <image> ...   guard: put screenshots on the screens branch, print Markdown links
+  hive bug <slice> "<text>"  queen: record a bug the founder found, send the slice back to a worker
+  hive watch [--interval S]  tell the queen when a slice's PR is merged or closed
+  hive cleanup <slice>       after merge: stop its stack, remove worktree and branch
+  hive quota                 Claude usage left (%)
+  hive config                the merged settings and the files they come from
+"""
+
+
+def command_help(cmd: str) -> str:
+    lines = [l for l in HELP.splitlines() if l.strip().startswith(f"hive {cmd}") or f"| hive {cmd}" in l]
+    return "\n".join(lines) if lines else HELP
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args:
+        return cmd_queen([])
+    cmd, rest = args[0], args[1:]
+    if cmd.startswith("-") and cmd not in ("-h", "--help"):
+        return cmd_queen(args)  # `hive -r` = `hive queen -r`: claude flags for the queen
+    table = {
+        "queen": cmd_queen, "init": cmd_init, "spawn": cmd_spawn, "set": cmd_set, "ask": cmd_ask,
+        "answer": cmd_answer, "done": cmd_done, "status": cmd_status, "report": cmd_report,
+        "watch": cmd_watch, "cleanup": cmd_cleanup, "quota": cmd_quota, "config": cmd_config,
+        "preview": cmd_preview, "screens": cmd_screens, "bug": cmd_bug, "inbox": cmd_inbox,
+    }
+    if cmd in ("help", "-h", "--help"):
+        print(HELP)
+    elif cmd == "hook":
+        {"pretool": hook_pretool, "stop": hook_stop}.get(rest[0] if rest else "", lambda: die("hook pretool|stop"))()
+    elif cmd in table and rest and rest[0] in ("-h", "--help"):
+        print(command_help(cmd))  # never pass --help on: `hive ask --help` once sent "--help" as a question
+    elif cmd in table:
+        table[cmd](rest)
+    else:
+        die(f"unknown command {cmd}; see `hive help`")
+
+
+if __name__ == "__main__":
+    main()

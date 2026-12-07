@@ -1,0 +1,59 @@
+# hive settings for this repository. See the hive README (github.com/andrjucha7/hive).
+# Commit this file. Put settings that differ per machine (preview slots, ports, model)
+# in ~/.hive/projects/<name>.toml instead; that file wins over this one.
+[project]
+name = "NAME"
+base = "main"            # branch slices start from and PRs target
+branch_prefix = "hive/"  # slice branches: hive/<slice>
+cap = 3                  # workers at once
+guard_cap = 2            # guards at once
+# model = "opus"         # leave unset to use your Claude default
+
+[commands]
+setup = ""               # run once in a new worktree before the worker starts
+test = ""                # the test gate: must pass before a worker or guard can finish
+test_timeout = 3600
+stack_down = ""          # stops a slice's dev stack at cleanup
+
+[ports]
+env = ""                 # env var holding a slice's port base; empty = no port allocation
+min = 20000
+max = 29900
+step = 100
+reserved = []            # port bases never handed out (preview slot ports are left out anyway)
+probe_offsets = [0]      # a base is free only if base+offset is free for each offset (e.g. [0, 1, 2] for 3 services)
+
+[quota]
+min_remaining = 15       # spawns queue when less Claude usage than this (%) is left
+
+[gate]
+max_red_stops = 5        # after this many red test runs in a row, let the session stop
+
+[review]
+high_risk = []           # globs; the report flags PRs that touch them
+screens_branch = "hive-screens"  # `hive screens` keeps PR screenshots on this branch, not in main
+
+secret_paths = []        # files no session may read
+
+# Previews: one per PR, on a fixed slot, so the founder can test and sign off before the merge.
+# The guard runs `hive preview start`; hive stops it at merge, close, cleanup or after idle_hours.
+# Commands run in the slice's worktree with HIVE_SLICE, HIVE_PREVIEW_SLOT, HIVE_PREVIEW_URL and
+# [ports] env (set to the slot's port). In env values, {slice} {slot} {port} {url} are filled in.
+# The start command must return once the app is up (run it detached).
+[preview]
+start = ""               # e.g. 'docker compose -p "pv-$HIVE_PREVIEW_SLOT" up -d --build --wait'
+stop = ""                # e.g. 'docker compose -p "pv-$HIVE_PREVIEW_SLOT" down'
+timeout = 900
+idle_hours = 48
+env = {}                 # e.g. { APP_URL = "{url}" }
+# [[preview.slots]]
+# name = "p1"
+# url = "https://p1.example.com"
+# port = 21000
+
+# [lanes.contracts]
+# serial = true          # one open slice at a time in this lane
+
+# [[never]]
+# pattern = 'regex'
+# reason = "why it is blocked"
