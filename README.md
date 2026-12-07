@@ -1,6 +1,8 @@
 # hive
 
-Parallel coding agent sessions with a human in charge. A queen session plans with you, up to three worker sessions build slices in parallel (test-first, each in its own git worktree), and a fresh guard session reviews each one, checks it on a live preview with browser screenshots and opens its PR. You always merge.
+Parallel coding agent sessions with a human in charge. A queen session plans with you, worker sessions build slices in parallel (test-first, each in its own git worktree), and a fresh guard session reviews each one, checks it on a live preview with browser screenshots and opens its PR. You always merge.
+
+How many run at once is a setting: `cap` limits workers (default 3) and `guard_cap` limits guards (default 2). Set them in `.hive.toml`, or per machine (see [Settings on each machine](#settings-on-each-machine)). A spawn over the cap waits in the queue until a session finishes.
 
 How a round flows, with the gates that hold it together: [docs/flow.md](docs/flow.md).
 
@@ -87,11 +89,3 @@ The roles, worktrees, gates and reports don't depend on a particular agent. The 
     python3 -m unittest discover -s tests -v
 
 Each test gets a throwaway git repo with a bare origin and its own `HIVE_HOME`.
-
-## Stack
-
-Python 3.11 (standard library only, one file: `bin/hive`), git worktrees, GitHub CLI.
-
-## License
-
-No license: the code is shown for reference. All rights reserved.

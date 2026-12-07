@@ -26,4 +26,4 @@ flowchart TD
 | No merge, no stray pushes | `hive hook pretool` on every Bash call | `gh pr merge`, pushes to any branch but the slice's own, repo/secret/ruleset changes, `git add -A`, force pushes |
 | Secret files | `secret_paths` denied to the Read tool, `[[never]]` regexes | Any session reading or copying credentials |
 | Human sign-off | The queen's report before every merge | Code that nobody tried on a preview |
-| Capacity | `cap`, lanes, dependencies, usage floor | Too many stacks at once, two schema changes in parallel, running out of Claude usage mid-slice |
+| Capacity | `cap` (workers, default 3), `guard_cap` (guards, default 2), lanes, dependencies, usage floor | Too many stacks at once, two schema changes in parallel, running out of agent usage mid-slice |
