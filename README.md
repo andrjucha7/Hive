@@ -42,6 +42,23 @@ One preview per open PR, on a fixed slot from `[[preview.slots]]` (name, URL, po
 
 hive writes the hooks into each worktree's local agent settings and excludes them from git.
 
+## Another agent for a role
+
+Workers and guards run in Claude Code unless `[agents.<role>]` says otherwise. They can also run in [Pi](https://github.com/earendil-works/pi), for example so that a different model reviews the workers' code. Put this in `~/.hive/projects/<project>.toml` on that machine:
+
+```toml
+[agents.guard]
+cmd = "pi"                        # claude (default) or pi
+model = "<provider>/<model>"      # required for pi
+skills = ["~/.claude/skills"]     # default; passed to pi as --skill, so /skill:rev works
+```
+
+- The queen always runs in Claude Code.
+- A Pi session gets the role's prompt (`--append-system-prompt`) and `pi/hive-guard.ts` (`--extension`). The extension sends Pi's bash and read calls to `hive hook pretool` and runs `hive hook stop` before Pi settles, so the command rules, `secret_paths` and the test gate are the same as in Claude Code.
+- Before it spawns, hive runs `pi auth check --model <model>`. When Pi is not ready (for example, an expired sign-in), the session runs in Claude Code and the queen is told why.
+- The Claude usage floor (`[quota]`) does not hold a session that runs in Pi.
+- Pi has no permission prompts: the hive rules above are the only limits on its commands.
+
 ## Commands
 
     hive                       start the queen
@@ -82,7 +99,7 @@ Each session starts with the role's prompt (`prompts/<role>.md` plus `prompts/wr
 
 Python 3.11+ (or `tomli`), `git` and `gh` (logged in).
 
-The roles, worktrees, gates and reports don't depend on a particular agent. The current runtime drives **Claude Code** sessions (its CLI and its hooks) in tabs of the **Herdr** terminal (its `hc` command), and optionally reads usage from `quota-axi`. Running hive with another coding agent or terminal means replacing those two adapters in `bin/hive`.
+The roles, worktrees, gates and reports don't depend on a particular agent. The current runtime drives **Claude Code** sessions (its CLI and its hooks; workers and guards can also run in **Pi**, see [Another agent for a role](#another-agent-for-a-role)) in tabs of the **Herdr** terminal (its `hc` command), and optionally reads usage from `quota-axi`. Running hive with another coding agent or terminal means replacing those two adapters in `bin/hive`.
 
 ## Tests
 

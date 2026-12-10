@@ -550,5 +550,92 @@ class Install(unittest.TestCase):
         self.assertTrue((skill / "SKILL.md").read_text().startswith("---\nname: hive\n"))
 
 
+class AgentChoice(HiveCase):
+    """[agents.<role>] picks Claude Code or Pi per role; Pi falls back to Claude when not signed in."""
+
+    def use_pi(self, ready=True, role="guard"):
+        self.skills = self.tmp / "skills"
+        (self.skills / "rev").mkdir(parents=True)
+        mf = self.home / "projects" / "demo.toml"
+        mf.parent.mkdir(parents=True, exist_ok=True)
+        mf.write_text(textwrap.dedent(f"""
+            secret_paths = [".env", "keys/*.pem"]
+            [agents.{role}]
+            cmd = "pi"
+            model = "google-ai-ultra/gemini-4-carbon"
+            skills = ["{self.skills}"]
+        """))
+        (self.bin / "pi").write_text("#!/bin/sh\n" + ("echo ready\nexit 0\n" if ready else "echo not_ready\nexit 1\n"))
+        (self.bin / "pi").chmod(0o755)
+
+    def low_quota(self):
+        out = json.dumps({"providers": [{"provider": "claude", "quotaSemantics": {"effectiveAvailability": [
+            {"scope": "all_models", "effectivePercentRemaining": 3}]}}]})
+        (self.bin / "quota-axi").write_text(f"#!/bin/sh\necho '{out}'\n")
+
+    def run_line(self):
+        return [l for l in self.hc_log.read_text().splitlines() if l.startswith("run ")][-1]
+
+    def test_guard_runs_in_pi_with_hives_rules_and_skills(self):
+        self.use_pi()
+        r = self.hive("spawn", "s1", "--role", "guard")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["agent"], "pi")
+        line = self.run_line()
+        self.assertIn("exec pi --append-system-prompt", line)
+        self.assertIn("hive-guard.ts", line)
+        self.assertIn("--model google-ai-ultra/gemini-4-carbon", line)
+        self.assertIn(f"--skill {self.skills}", line)
+        self.assertIn("/skill:rev", line)
+        self.assertIn("HIVE_BIN=", line)
+        self.assertNotIn("exec claude", line)
+        self.assertEqual(self.state("s1")["agent"], "pi")
+        self.assertIn("## Running in Pi", (self.home / "state/demo/prompts/guard.md").read_text())
+
+    def test_worker_stays_on_claude(self):
+        self.use_pi()
+        r = self.hive("spawn", "s2", "--task", "do s2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("exec claude --permission-mode auto", self.run_line())
+        self.assertEqual(self.state("s2")["agent"], "claude")
+        self.assertNotIn("## Running in Pi", (self.home / "state/demo/prompts/worker.md").read_text())
+
+    def test_pi_not_signed_in_falls_back_to_claude_and_says_so(self):
+        self.use_pi(ready=False)
+        r = self.hive("spawn", "s1", "--role", "guard")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = self.run_line()
+        self.assertIn("exec claude --permission-mode auto", line)
+        self.assertIn("with /rev", line)
+        self.assertEqual(self.state("s1")["agent"], "claude")
+        self.assertIn("falls back to claude: pi is not ready", (self.home / "state/demo/events.log").read_text())
+
+    def test_claude_usage_floor_does_not_hold_a_pi_guard(self):
+        self.use_pi()
+        self.low_quota()
+        self.assertEqual(self.hive("spawn", "s1", "--role", "guard").returncode, 0)
+        r = self.hive("spawn", "s2", "--task", "do s2")
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertIn("usage limit", r.stdout)
+
+    def test_unknown_agent_is_refused(self):
+        self.use_pi()
+        mf = self.home / "projects" / "demo.toml"
+        mf.write_text(mf.read_text().replace('cmd = "pi"', 'cmd = "gemini"'))
+        r = self.hive("spawn", "s1", "--role", "guard")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("agents.guard.cmd", r.stderr)
+
+    def test_pi_reads_of_secret_paths_are_blocked(self):
+        self.use_pi()
+        env = {"HIVE_MAIN": str(self.main)}
+        for path, code in [(".env", 2), ("keys/a.pem", 2), (str(self.main / ".env"), 2),
+                           ("README", 0), ("src/env.py", 0)]:
+            with self.subTest(path=path):
+                payload = json.dumps({"tool_name": "Read", "tool_input": {"file_path": path}, "cwd": str(self.main)})
+                r = self.hive("hook", "pretool", env=env, stdin=payload)
+                self.assertEqual(r.returncode, code, r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

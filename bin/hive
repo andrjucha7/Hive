@@ -41,7 +41,13 @@ DEFAULTS = {
     "preview": {"start": "", "stop": "", "timeout": 900, "idle_hours": 48, "env": {}, "slots": []},
     "lanes": {},
     "never": [],
+    # Which coding agent runs a worker or guard: [agents.worker] / [agents.guard] with
+    # cmd = "claude" | "pi", model, and for pi: skills (dirs passed as --skill).
+    "agents": {},
 }
+
+AGENTS = ("claude", "pi")
+PI_EXTENSION = HIVE_ROOT / "pi" / "hive-guard.ts"
 
 FINISHED = {"merged", "closed", "cleaned"}
 
@@ -269,6 +275,58 @@ def prompt_file(pr: Project, role: str) -> Path:
     return out
 
 
+# ---------------------------------------------------------------- agents
+
+def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
+    """The agent that runs `role`, and why hive fell back to Claude (None when it did not).
+    A pi agent whose sign-in is not ready (expired plan login, pilot ended) falls back to
+    claude, so a slice never waits on a login nobody is watching."""
+    cfg = dict(pr.cfg["agents"].get(role) or {})
+    cmd = cfg.get("cmd", "claude")
+    if cmd not in AGENTS:
+        die(f"agents.{role}.cmd is {cmd!r}; use one of: {', '.join(AGENTS)}")
+    if cmd == "pi":
+        if not cfg.get("model"):
+            return {"cmd": "claude"}, f"agents.{role}.model is not set"
+        try:
+            res = run(["pi", "auth", "check", "--model", cfg["model"]], check=False, timeout=30)
+            ready = res.returncode == 0
+            why = (res.stdout or res.stderr or "").strip().splitlines()[-1:] or [f"exit {res.returncode}"]
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            ready, why = False, [type(e).__name__]
+        if not ready:
+            return {"cmd": "claude"}, f"pi is not ready for {cfg['model']} ({why[0]})"
+    return {**cfg, "cmd": cmd}, None
+
+
+def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> list[str]:
+    """The command line that starts the role's session in its worktree."""
+    prompt = prompt_file(pr, role)
+    if agent["cmd"] == "pi":
+        prompt.write_text(prompt.read_text().rstrip() + "\n\n" + PI_NOTE)
+        argv = ["pi", "--append-system-prompt", str(prompt), "--name", f"{role}-{sid}",
+                "--extension", str(PI_EXTENSION), "--model", agent["model"]]
+        for d in agent.get("skills", ["~/.claude/skills"]):
+            p = Path(d).expanduser()
+            if p.exists():
+                argv += ["--skill", str(p)]
+        return argv + [first.replace("with /rev", "with the rev skill (/skill:rev)")]
+    argv = ["claude", "--permission-mode", "auto", "--append-system-prompt-file", str(prompt),
+            "-n", f"{role}-{sid}"]
+    model = agent.get("model") or pr.cfg["project"].get("model")
+    if model:
+        argv += ["--model", model]
+    return argv + [first]
+
+
+PI_NOTE = """## Running in Pi
+
+You run in Pi, not Claude Code. Skills run as `/skill:<name>` (for example `/skill:rev`): \
+read the skill's SKILL.md and follow it. Where these instructions say `/rev`, use the rev skill. \
+hive's command rules and test gate apply here too: a blocked command or a red test run comes \
+back to you as a message; read it and act on it."""
+
+
 # ---------------------------------------------------------------- settings
 
 def hook_cmd(sub: str) -> str:
@@ -459,8 +517,9 @@ def cmd_spawn(args: list[str]) -> None:
     running = [k for k, v in others.items() if v.get("role") == role and v.get("terminal") in live]
     if len(running) >= int(pr.cfg["project"][cap_key]) and not o.get("force"):
         queue(f"{len(running)} {role}s already running ({', '.join(running)})")
-    # quota
-    left = quota_remaining()
+    agent, fallback = agent_for(pr, role)
+    # quota (Claude usage only: a session on another agent does not spend it)
+    left = quota_remaining() if agent["cmd"] == "claude" else None
     floor = int(pr.cfg["quota"]["min_remaining"])
     if left is not None and left < floor and not o.get("force"):
         queue(f"usage limit: {left}% left, floor is {floor}%")
@@ -511,15 +570,17 @@ def cmd_spawn(args: list[str]) -> None:
         if bugs.exists():
             first += (f" The founder reported bugs ({bugs}): check each fix on the preview, "
                       f"then update the existing PR #{st.get('pr')} body.")
-    claude = ["claude", "--permission-mode", "auto", "--append-system-prompt-file", str(prompt_file(pr, role)),
-              "-n", f"{role}-{sid}"]
-    model = pr.cfg["project"].get("model")
-    if model:
-        claude += ["--model", model]
-    claude.append(first)
+    if agent["cmd"] == "pi":
+        env["HIVE_BIN"] = str(Path(__file__).resolve())
+        env["HIVE_TEST_TIMEOUT"] = str(pr.cfg["commands"]["test_timeout"])
+    if fallback:
+        pr.log(f"{sid}: {role} falls back to claude: {fallback}")
+        notify_queen(pr, f"[hive] {sid}: the {role} runs on Claude, not Pi: {fallback}. "
+                         f"To use Pi again, sign in there (`pi`, then `/login`).")
+    cmd = agent_argv(pr, role, sid, agent, first)
     setup = pr.cfg["commands"].get("setup") if role == "worker" else ""
     script = (f"{setup} || echo 'hive: setup failed, the session starts anyway'; " if setup else "") \
-        + "exec " + shlex.join(claude)
+        + "exec " + shlex.join(cmd)
     name = f"{pr.name[:8]}-{sid}-{role[0]}"[:32]
     argv = ["run", "--bg", "--json", "--name", name, "--cwd", str(wt), "--outlive-parent",
             "--label", f"hive.project={pr.name}", "--label", f"hive.slice={sid}", "--label", f"hive.role={role}"]
@@ -530,11 +591,11 @@ def cmd_spawn(args: list[str]) -> None:
     res = hc(*argv)
     addr = json.loads(res.stdout).get("address")
     st.update({"role": role, "terminal": addr, "status": "building" if role == "worker" else "reviewing",
-               "started_at": now()})
+               "started_at": now(), "agent": agent["cmd"]})
     st.pop("queued_reason", None)
     pr.save(sid, st)
-    print(json.dumps({"slice": sid, "role": role, "terminal": addr, "branch": st["branch"],
-                      "worktree": str(wt), "port": port}))
+    print(json.dumps({"slice": sid, "role": role, "agent": agent["cmd"], "terminal": addr,
+                      "branch": st["branch"], "worktree": str(wt), "port": port}))
 
 
 def cmd_set(args: list[str]) -> None:
@@ -1022,8 +1083,36 @@ def split_segments(cmd: str) -> list[str]:
     return [s.strip() for s in re.split(r"&&|\|\||;|\n|\|", cmd) if s.strip()]
 
 
+def secret_read(path: str, cwd: str) -> bool:
+    """True when `path` matches a secret_paths glob, relative to the worktree or absolute."""
+    if not path:
+        return False
+    try:
+        pats = Project.find().cfg.get("secret_paths", [])
+    except SystemExit:
+        return False
+    full = Path(cwd, os.path.expanduser(path)).resolve()
+    try:
+        rel = str(full.relative_to(Path(cwd).resolve()))
+    except ValueError:
+        rel = str(full)
+    for pat in pats:
+        p = pat.removeprefix("./").lstrip("/") if not pat.startswith("//") else pat[1:]
+        if any(fnmatch.fnmatch(c, p) or fnmatch.fnmatch(c, f"**/{p}") or fnmatch.fnmatch(Path(c).name, p)
+               for c in (rel, str(full))):
+            return True
+    return False
+
+
 def hook_pretool() -> None:
     data = json.load(sys.stdin)
+    if data.get("tool_name") == "Read":
+        # Claude enforces secret_paths with permissions.deny; Pi sends its reads here.
+        path = (data.get("tool_input") or {}).get("file_path", "")
+        if secret_read(path, data.get("cwd") or os.getcwd()):
+            print(f"hive blocked this read: {path} is in secret_paths", file=sys.stderr)
+            sys.exit(2)
+        sys.exit(0)
     if data.get("tool_name") != "Bash":
         sys.exit(0)
     cmd = (data.get("tool_input") or {}).get("command", "")
