@@ -9,6 +9,11 @@ cap = 3                  # workers at once
 guard_cap = 2            # guards at once
 # model = "opus"         # leave unset to use your Claude default
 
+# Run a role in another agent (best in ~/.hive/projects/<name>.toml; see the README):
+# [agents.guard]
+# cmd = "pi"
+# model = "google-ai-ultra/gemini-4-carbon"
+
 [commands]
 setup = ""               # run once in a new worktree before the worker starts
 test = ""                # the test gate: must pass before a worker or guard can finish
