@@ -636,6 +636,42 @@ class AgentChoice(HiveCase):
                 r = self.hive("hook", "pretool", env=env, stdin=payload)
                 self.assertEqual(r.returncode, code, r.stderr)
 
+    def add_to_machine_file(self, text):
+        mf = self.home / "projects" / "demo.toml"
+        mf.parent.mkdir(parents=True, exist_ok=True)
+        mf.write_text((mf.read_text() if mf.exists() else "") + textwrap.dedent(text))
+
+    def test_effort_section_sets_each_roles_claude_effort(self):
+        self.add_to_machine_file("""
+            [effort]
+            worker = "medium"
+            guard = "high"
+        """)
+        self.assertEqual(self.hive("spawn", "s1", "--task", "do s1").returncode, 0)
+        self.assertIn("--effort medium", self.run_line())
+        self.assertEqual(self.hive("spawn", "s1", "--role", "guard").returncode, 0)
+        self.assertIn("--effort high", self.run_line())
+
+    def test_no_effort_means_no_flag(self):
+        self.assertEqual(self.hive("spawn", "s1", "--task", "do s1").returncode, 0)
+        self.assertNotIn("--effort", self.run_line())
+
+    def test_agent_effort_wins_and_rides_on_the_pi_model(self):
+        self.use_pi()
+        self.add_to_machine_file('effort = "xhigh"\n[effort]\nguard = "low"\n')
+        self.assertEqual(self.hive("spawn", "s1", "--role", "guard").returncode, 0)
+        line = self.run_line()
+        self.assertIn("--model google-ai-ultra/gemini-4-carbon:xhigh", line)
+        self.assertNotIn("--effort", line)
+
+    def test_a_pi_role_that_falls_back_keeps_its_effort(self):
+        self.use_pi(ready=False)
+        self.add_to_machine_file('effort = "high"\n')
+        self.assertEqual(self.hive("spawn", "s1", "--role", "guard").returncode, 0)
+        line = self.run_line()
+        self.assertIn("exec claude", line)
+        self.assertIn("--effort high", line)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,8 +42,10 @@ DEFAULTS = {
     "lanes": {},
     "never": [],
     # Which coding agent runs a worker or guard: [agents.worker] / [agents.guard] with
-    # cmd = "claude" | "pi", model, and for pi: skills (dirs passed as --skill).
+    # cmd = "claude" | "pi", model, effort, and for pi: skills (dirs passed as --skill).
     "agents": {},
+    # Older form of agents.<role>.effort: [effort] worker = "medium", guard = "high".
+    "effort": {},
 }
 
 AGENTS = ("claude", "pi")
@@ -302,10 +304,15 @@ def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
 def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> list[str]:
     """The command line that starts the role's session in its worktree."""
     prompt = prompt_file(pr, role)
+    # Read from the config, not `agent`: a Pi role that fell back to Claude keeps its effort.
+    effort = (pr.cfg["agents"].get(role) or {}).get("effort") or pr.cfg["effort"].get(role)
     if agent["cmd"] == "pi":
         prompt.write_text(prompt.read_text().rstrip() + "\n\n" + PI_NOTE)
+        model = agent["model"]
+        if effort and ":" not in model.rsplit("/", 1)[-1]:
+            model += f":{effort}"  # Pi's thinking level rides on the model: provider/id:high
         argv = ["pi", "--append-system-prompt", str(prompt), "--name", f"{role}-{sid}",
-                "--extension", str(PI_EXTENSION), "--model", agent["model"]]
+                "--extension", str(PI_EXTENSION), "--model", model]
         for d in agent.get("skills", ["~/.claude/skills"]):
             p = Path(d).expanduser()
             if p.exists():
@@ -316,6 +323,8 @@ def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> lis
     model = agent.get("model") or pr.cfg["project"].get("model")
     if model:
         argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
     return argv + [first]
 
 

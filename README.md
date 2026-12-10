@@ -51,9 +51,11 @@ Workers and guards run in Claude Code unless `[agents.<role>]` says otherwise. T
 cmd = "pi"                        # claude (default) or pi
 model = "<provider>/<model>"      # required for pi
 skills = ["~/.claude/skills"]     # default; passed to pi as --skill, so /skill:rev works
+effort = "high"                   # optional: claude --effort, or the model's :<level> in pi
 ```
 
 - The queen always runs in Claude Code.
+- `effort` also works without `cmd`, to set a Claude role's effort. The older `[effort]` section (`worker = "medium"`, `guard = "high"`) still works; `agents.<role>.effort` wins.
 - A Pi session gets the role's prompt (`--append-system-prompt`) and `pi/hive-guard.ts` (`--extension`). The extension sends Pi's bash and read calls to `hive hook pretool` and runs `hive hook stop` before Pi settles, so the command rules, `secret_paths` and the test gate are the same as in Claude Code.
 - Before it spawns, hive runs `pi auth check --model <model>`. When Pi is not ready (for example, an expired sign-in), the session runs in Claude Code and the queen is told why.
 - The Claude usage floor (`[quota]`) does not hold a session that runs in Pi.
