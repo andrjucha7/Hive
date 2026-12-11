@@ -189,7 +189,8 @@ class SliceFlow(HiveCase):
         r = self.hive("ask", "Q: use A or B? I recommend A", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.state("s1")["question"], "Q: use A or B? I recommend A")
-        self.assertIn("OPEN QUESTION", self.hive("report", "s1").stdout)
+        self.assertIn("OPEN QUESTION: ", self.hive("report", "s1").stdout)
+        self.assertIn("question.md", self.hive("report", "s1").stdout)
         r = self.hive("answer", "s1", "A")
         self.assertIn("answer saved", r.stdout)  # stub hc: t5 is not live
         self.assertNotIn("question", self.state("s1"))
@@ -206,9 +207,13 @@ class SliceFlow(HiveCase):
         rep.write_text("Fixed: 2. Deferred: 1.")
         self.assertNotEqual(self.hive("done", env=env).returncode, 0)  # needs --report
         r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--pr", "https://github.com/me/demo/pull/42", env=env)
+        self.assertNotEqual(r.returncode, 0)  # needs --open-hm
+        self.assertIn("--open-hm", r.stderr)
+        r = self.hive("done", "--summary", str(rep), "--report", str(rep), "--pr", "https://github.com/me/demo/pull/42",
+                      "--open-hm", "0", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         st = self.state("s1")
-        self.assertEqual((st["status"], st["pr"]), ("pr-open", 42))
+        self.assertEqual((st["status"], st["pr"], st["open_hm"]), ("pr-open", 42, 0))
 
     def test_spawn_queues_on_dependency_and_lane(self):
         brief = self.tmp / "brief.md"
@@ -281,7 +286,8 @@ class FounderReport(HiveCase):
         r = self.hive("done", "--report", str(rep), "--pr", "7", env=self.env_for("guard"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--summary", r.stderr)
-        r = self.hive("done", "--summary", str(summ), "--report", str(rep), "--pr", "7", env=self.env_for("guard"))
+        r = self.hive("done", "--summary", str(summ), "--report", str(rep), "--pr", "7", "--open-hm", "1",
+                      env=self.env_for("guard"))
         self.assertEqual(r.returncode, 0, r.stderr)
         out = self.hive("report", "s1").stdout
         self.assertIn("1. Open the page.", out)       # the short report is shown
@@ -433,7 +439,9 @@ class QueenRecovery(HiveCase):
         self.assertIn("WARNING", r.stderr)
         self.assertIn("hive queen --here", r.stderr)
         self.assertIn("hive inbox", r.stdout)
-        self.assertIn("[hive] question from s1: Q: A or B?", self.inbox())
+        self.assertIn("[hive] question from s1 → ", self.inbox())
+        self.assertIn("slices/s1/question.md", self.inbox())
+        self.assertNotIn("A or B", self.inbox())  # the full text stays in the file
 
     def test_status_flags_the_gone_queen_and_inbox_empties_after_reading(self):
         self.worker_asks()
@@ -600,15 +608,25 @@ class AgentChoice(HiveCase):
         self.assertEqual(self.state("s2")["agent"], "claude")
         self.assertNotIn("## Running in Pi", (self.home / "state/demo/prompts/worker.md").read_text())
 
-    def test_pi_not_signed_in_falls_back_to_claude_and_says_so(self):
+    def test_pi_not_signed_in_holds_the_guard_and_tells_the_queen(self):
         self.use_pi(ready=False)
-        r = self.hive("spawn", "s1", "--role", "guard")
+        self.hive("set", "s1", "status=built")
+        r = self.hive("spawn", "s1", "--role", "guard", "--fast")
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertNotIn("run ", self.hc_log.read_text() if self.hc_log.exists() else "")
+        self.assertIn("Pi login", self.state("s1")["queued_reason"])
+        inbox = (self.home / "state/demo/queen-inbox.md").read_text()
+        self.assertIn("the guard waits. Pi is not ready", inbox)
+        self.assertIn("`s1 claude`", inbox)
+        # the founder replies "s1 claude": the guard runs on Claude once and loses the fast lane
+        r = self.hive("spawn", "s1", "--role", "guard", "--claude")
         self.assertEqual(r.returncode, 0, r.stderr)
         line = self.run_line()
         self.assertIn("exec claude --permission-mode auto", line)
         self.assertIn("with /rev", line)
-        self.assertEqual(self.state("s1")["agent"], "claude")
-        self.assertIn("falls back to claude: pi is not ready", (self.home / "state/demo/events.log").read_text())
+        st = self.state("s1")
+        self.assertEqual((st["agent"], st["reviewed_by"], st["fast"]), ("claude", "claude", False))
+        self.assertEqual(st["fast_off"], "reviewed on Claude")
 
     def test_claude_usage_floor_does_not_hold_a_pi_guard(self):
         self.use_pi()
@@ -646,6 +664,8 @@ class AgentChoice(HiveCase):
             [effort]
             worker = "medium"
             guard = "high"
+            [agents.guard]
+            cmd = "claude"
         """)
         self.assertEqual(self.hive("spawn", "s1", "--task", "do s1").returncode, 0)
         self.assertIn("--effort medium", self.run_line())
@@ -664,10 +684,10 @@ class AgentChoice(HiveCase):
         self.assertIn("--model google-ai-ultra/gemini-4-carbon:xhigh", line)
         self.assertNotIn("--effort", line)
 
-    def test_a_pi_role_that_falls_back_keeps_its_effort(self):
+    def test_a_pi_role_that_runs_on_claude_keeps_its_effort(self):
         self.use_pi(ready=False)
         self.add_to_machine_file('effort = "high"\n')
-        self.assertEqual(self.hive("spawn", "s1", "--role", "guard").returncode, 0)
+        self.assertEqual(self.hive("spawn", "s1", "--role", "guard", "--claude").returncode, 0)
         line = self.run_line()
         self.assertIn("exec claude", line)
         self.assertIn("--effort high", line)

@@ -4,6 +4,21 @@ These rules apply to every text the founder reads: summaries, reports, questions
 
 The founder tests each slice before the merge. Write so that a busy person who did not see the work can follow the steps without help.
 
+## Length
+
+The first message is always short. Give details only when the founder asks.
+
+| Text | Limit |
+|---|---|
+| A normal reply from the queen | 7 lines or fewer |
+| A status | 10 lines or fewer |
+| A question to the founder | 3–8 sentences, in the layout below |
+| The round summary | 8 lines or fewer |
+| Review in short | 5 lines or fewer |
+| Try it | complete: never shorten it |
+
+Lead with what you need from the founder.
+
 ## Rules (based on ASD-STE100 Simplified Technical English)
 
 - Write one instruction per sentence. Use the imperative: "Open the page.", not "You should open the page."
@@ -18,6 +33,18 @@ The founder tests each slice before the merge. Write so that a busy person who d
 - Technical names, file paths, commands and URLs stay as they are. Put them in `code`.
 - Do not use jargon without a reason. Do not explain how the code works unless the founder asks.
 - Do not write "simply", "just" or "obviously".
+
+## A question to the founder (queen)
+
+```
+Q<n> · <slice> (<worker|guard>) — <title, 6 words or fewer>
+Issue: <1 sentence in plain words>
+Options: A) <one line>  B) <one line>
+Recommend: <letter>. Obvious and safe? <yes or no, 1 sentence>. Confidence: <nn>%.
+Reply: <slice> A | <slice> B | <slice> <your words>
+```
+
+Number the questions Q1, Q2 … for the whole round, so the founder can answer several in one message.
 
 ## The summary (worker: `hive done --summary <file>`)
 
@@ -42,7 +69,9 @@ The worker's three parts, corrected after you followed "Try it" on the preview, 
 
 ```
 ## Review in short
-<5–30 lines: what the review found and fixed, what it deferred and why, the high-risk paths the founder must look at, and anything the founder must decide.>
+<5 lines or fewer: each H and M finding as one line (`H · 90% · file:line · issue → fixed`),
+the number of L findings deferred, the high-risk paths the founder must look at, and anything
+the founder must decide.>
 ```
 
-Keep the short report near 25 lines. It goes into the queen's tab. The full report goes into the PR description, with the screenshots.
+Keep the short report near 25 lines. It goes into the queen's tab. The full report goes into the PR description, with the screenshots and every finding.

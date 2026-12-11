@@ -1,6 +1,6 @@
 # hive
 
-Parallel coding agent sessions with a human in charge. A queen session plans with you, worker sessions build slices in parallel (test-first, each in its own git worktree), and a fresh guard session reviews each one, checks it on a live preview with browser screenshots and opens its PR.
+Parallel coding agent sessions with a human in charge. A queen session plans with you, worker sessions build slices in parallel (test-first, each in its own git worktree), and a fresh guard session on another model reviews each one, checks it on a live preview with browser screenshots and opens its PR. You merge every slice that changes the UI, high-risk code or a product decision; the queen merges the rest after hive's checks.
 
 How many run at once is a setting: `cap` limits workers (default 3) and `guard_cap` limits guards (default 2). Set them in `.hive.toml`, or per machine (see [Settings on each machine](#settings-on-each-machine)). A spawn over the cap waits in the queue until a session finishes.
 
@@ -10,23 +10,34 @@ How a round flows, with the gates that hold it together: [docs/flow.md](docs/flo
 
 | Role | Where | Does | Never |
 |---|---|---|---|
-| **queen** | the terminal tab you run `hive` in, main checkout | plans the round with you, writes briefs, spawns workers and guards, relays questions, gives you the short report before every merge, sends your bugs back | edits project code (unless you tell it to), pushes, merges |
+| **queen** | the terminal tab you run `hive` in, main checkout | plans the round with you, writes briefs, spawns workers and guards, sums up questions for you, gives you the short report before every full-lane merge, merges fast-lane slices with `hive merge`, sends your bugs back | edits project code (unless you tell it to), pushes, `gh pr merge` |
 | **worker** | own tab, own worktree `~/.hive/worktrees/<project>/<slice>`, branch `hive/<slice>` | builds the slice test-first, marks it done in the build plan, writes the summary with the "Try it" steps, `hive done --summary` | pushes, opens PRs, merges |
-| **guard** | replaces the worker in the same worktree | rebases, reviews, starts the preview, follows "Try it" in a browser and takes screenshots, pushes the branch, opens the PR, `hive done --summary --report --pr` | merges, pushes any other branch |
-| **watch** | own tab | polls GitHub; tells the queen when a slice's PR is merged or closed; stops previews at merge, close or after `idle_hours` | — |
+| **guard** | replaces the worker in the same worktree; runs in Pi on a second model by default | rebases, reviews, scores each finding (H/M/L and confidence), starts the preview, follows "Try it" in a browser and takes screenshots, pushes the branch, opens the PR, `hive done --summary --report --pr --open-hm` | merges, pushes any other branch |
+| **watch** | own tab | polls GitHub; tells the queen when a slice's PR is merged or closed; after a merge rebases the other open slices (a script; a guard only on a conflict or red tests); stops previews at merge, close or after `idle_hours` | — |
 
 ## The flow
 
 1. Run `hive` inside the project's main checkout. The queen recovers state and tells you where things stand.
    To pick up an earlier queen conversation, run `hive -r`: only `hive` tells the workers where the queen is and loads the queen's safety hook. A queen resumed outside hive runs `hive queen --here`; until then hive keeps its messages in `hive inbox` and `hive status` shows the queen as GONE.
-2. You and the queen pick slices. The queen runs `hive spawn <slice> --task-file <brief> [--after S1] [--lane contracts]`. Spawns queue (exit 75) when the cap, a lane, a dependency or the usage floor says not yet.
-3. A worker with a question runs `hive ask`; the queen relays it to you; your answer goes back with `hive answer`. The worker keeps going on everything the answer does not block.
+2. You and the queen pick slices and mark each one **fast** (no UI, no high-risk path, no product call) or **full**. The queen runs `hive spawn <slice> --task-file <brief> --files <a,b> --fast|--full [--after S1] [--lane contracts]`. Spawns queue (exit 75) when the cap, a lane, a dependency, a file overlap with an open slice or the usage floor says not yet.
+3. A worker with a question runs `hive ask`. The full question goes to a file; the queen's tab gets only its path. The queen checks the decision record and the board, then gives you a summary of 3–8 sentences (issue, options, recommendation, confidence). Your answer goes back with `hive answer`. The worker keeps going on everything the answer does not block.
 4. A worker cannot finish while the test command is red (stop hook). After `max_red_stops` red tries it may stop and the queen tells you.
 5. Worker done → the queen spawns the guard → the guard checks the "Try it" steps on the slice's preview, puts the screenshots on the `hive-screens` branch and opens the PR → the queen runs `hive report <slice>` and gives you the short report (about 25 lines): the preview URL, **What you can do now**, **Try it**, **What you can't click**, **Review in short**. The full report with screenshots is the PR description.
-6. You test on the preview and reply in the queen's tab: `<slice> ok`, or `<slice> bug: <what you saw>`. A bug goes back to a worker (`hive bug`), the guard checks the fix on the preview, updates the PR and you get a new report.
-7. After ok, you merge on GitHub. The watcher (or you: "merged S3") tells the queen, which runs `hive cleanup` and starts what waited for it, from fresh main. After each round the queen gives you a summary of about 15 lines.
+6. **Fast lane:** the queen runs `hive merge <slice>`. It squash-merges only when all checks pass: no `high_risk` or `ui_paths` file, a review on Pi (not the Claude fallback), green CI (or a green local test run when the repo has no CI), no open H/M findings, no conflict. You get one line: `Merged S4 (#12): … Undo: hive revert S4`. If a check fails, the slice goes to step 7.
+7. **Full lane:** you test on the preview and reply in the queen's tab: `<slice> ok`, or `<slice> bug: <what you saw>`. A bug goes back to a worker (`hive bug`), the guard checks the fix on the preview, updates the PR and you get a new report. After ok, you merge on GitHub.
+8. The watcher (or you: "merged S3") tells the queen, which runs `hive cleanup` and starts what waited for it, from fresh main. The watcher also rebases every other open slice on the new main, runs the tests and pushes; a conflict or red tests start that slice's guard (`hive done --rebased`). After each round the queen gives you a summary of 8 lines or fewer and clears the board.
 
-Everything you read follows `prompts/writing.md` (short imperative sentences, based on ASD-STE100). hive appends it to every role's prompt.
+Everything you read follows `prompts/writing.md` (short imperative sentences, based on ASD-STE100, with length limits: replies 7 lines, status 10, round summary 8, Review in short 5; Try it is never shortened). hive appends it to every role's prompt.
+
+## The board
+
+`~/.hive/state/<project>/board.jsonl`, outside the repo. Four line types: `decision`, `touches` (a slice's files), `blocked`, `merged`. One line of 120 characters or fewer; hive keeps only the newest line per slice and type (decisions: one per ID). hive writes `touches`, `blocked` and `merged` itself; the queen writes `decision`. `hive board` in a slice shows only the decisions and the lines on its own files; a new line that concerns a running slice is typed into its tab. `hive board clear` empties it after the round.
+
+Decisions also go into the project's decision record (as `AGENTS.md` names it): a folder of records gets a file from the slice that asked, in its branch; a single-file record gets all of the round's decisions in one docs-only fast-lane slice.
+
+## Pi login
+
+When Pi is not signed in, the guard waits (exit 75) and the queen tells you. Sign in (`pi`, then `/login`), or reply `<slice> claude`: the queen runs `hive spawn <slice> --role guard --claude`, and that slice loses the fast lane.
 
 ## Previews
 
@@ -38,26 +49,33 @@ One preview per open PR, on a fixed slot from `[[preview.slots]]` (name, URL, po
 
 ## Guard rails
 
-`hive hook pretool` (a pre-tool hook on shell commands in every hive session) blocks: `gh pr merge`, repo/secret/variable/ruleset/release changes, `gh api` writes, any `git push` except the slice's own branch (`--force-with-lease` allowed, `--force`, deletes, `--all`, `--tags` not; the queen may not push at all), bare `git stash`, `pkill`/`killall`, `--no-sandbox`, `git add -A`/`.`, `git commit -a`, prettier, `git merge`, plus the project's `[[never]]` regexes. `secret_paths` are denied to the agent's file-read tool.
+`hive hook pretool` (a pre-tool hook on shell commands in every hive session) blocks: `gh pr merge`, `hive merge`/`hive revert` in workers and guards, repo/secret/variable/ruleset/release changes, `gh api` writes, any `git push` except the slice's own branch (`--force-with-lease` allowed, `--force`, deletes, `--all`, `--tags` not; the queen may not push at all), bare `git stash`, `pkill`/`killall`, `--no-sandbox`, `git add -A`/`.`, `git commit -a`, prettier, `git merge`, plus the project's `[[never]]` regexes. `secret_paths` are denied to the agent's file-read tool.
 
 hive writes the hooks into each worktree's local agent settings and excludes them from git.
 
 ## Another agent for a role
 
-Workers and guards run in Claude Code unless `[agents.<role>]` says otherwise. They can also run in [Pi](https://github.com/earendil-works/pi), for example so that a different model reviews the workers' code. Put this in `~/.hive/projects/<project>.toml` on that machine:
+Workers run in Claude Code unless `[agents.worker]` says otherwise. The guard runs in [Pi](https://github.com/earendil-works/pi) on a second model family (default `google-ai-ultra/gemini-4-neon`, effort `high`) unless `[agents.guard]` says otherwise, so a different model reviews the workers' code. A Pi guard section that does not set `model` or `effort` keeps the default's. To review in Claude Code instead (a machine without Pi), put this in `~/.hive/projects/<project>.toml`:
 
 ```toml
 [agents.guard]
-cmd = "pi"                        # claude (default) or pi
+cmd = "claude"
+```
+
+All the keys of a role:
+
+```toml
+[agents.guard]
+cmd = "pi"                        # claude or pi
 model = "<provider>/<model>"      # required for pi
 skills = ["~/.claude/skills"]     # default; passed to pi as --skill, so /skill:rev works
 effort = "high"                   # optional: claude --effort, or the model's :<level> in pi
 ```
 
 - The queen always runs in Claude Code.
-- `effort` also works without `cmd`, to set a Claude role's effort. The older `[effort]` section (`worker = "medium"`, `guard = "high"`) still works; `agents.<role>.effort` wins.
+- `effort` also works without `cmd`, to set a role's effort (a worker section without `cmd` runs in Claude, a guard section in Pi). The older `[effort]` section (`worker = "medium"`, `guard = "high"`) still works; `agents.<role>.effort` wins.
 - A Pi session gets the role's prompt (`--append-system-prompt`) and `pi/hive-guard.ts` (`--extension`). The extension sends Pi's bash and read calls to `hive hook pretool` and runs `hive hook stop` before Pi settles, so the command rules, `secret_paths` and the test gate are the same as in Claude Code.
-- Before it spawns, hive runs `pi auth check --model <model>`. When Pi is not ready (for example, an expired sign-in), the session runs in Claude Code and the queen is told why.
+- Before it spawns, hive runs `pi auth check --model <model>`. When Pi is not ready (for example, an expired sign-in), a guard waits and the queen tells you (see "Pi login"); a worker runs in Claude Code and the queen is told why.
 - The Claude usage floor (`[quota]`) does not hold a session that runs in Pi.
 - Pi has no permission prompts: the hive rules above are the only limits on its commands.
 
@@ -69,12 +87,16 @@ effort = "high"                   # optional: claude --effort, or the model's :<
     hive inbox                 queen: messages missed while her tab was gone
     hive init                  write a .hive.toml template into this repo
     hive status [--json]       slices, sessions, PRs, open questions, usage left
-    hive spawn <slice> ...     start a worker (or --role guard)
+    hive spawn <slice> ...     start a worker (or --role guard); --files a,b, --fast | --full, --claude
     hive set <slice> k=v ...   plan or correct a slice's state
-    hive ask "<question>"      worker/guard → you, through the queen
+    hive ask "<question>"      worker/guard → you, through the queen (the queen gets the file path)
     hive answer <slice> "<a>"  queen → the slice's session
+    hive board [--all]         this slice's board lines; `hive board decision "<ID> …"`; `hive board clear`
     hive done --summary F      worker finished (or --red: gave up)
-    hive done --summary F --report F --pr N   guard: short report, full PR body
+    hive done --summary F --report F --pr N --open-hm N   guard: short report, full PR body, open H/M findings
+    hive done --rebased        guard: fixed a rebase after another slice merged
+    hive merge <slice>         queen: squash-merge a fast-lane slice after hive's checks
+    hive revert <slice>        open a PR that reverts a merged slice
     hive report <slice>        the short report for you
     hive preview start [<s>] | stop <s> | list
     hive screens <png> ...     guard: screenshots to the screens branch, prints Markdown links

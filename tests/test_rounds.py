@@ -1,0 +1,241 @@
+"""Tests for the round features: the Gemini guard default, the board, file overlap,
+the fast lane and the rebase after a merge. Run: python3 -m unittest discover -s tests -v
+"""
+import json
+import textwrap
+import unittest
+
+from test_hive import HiveCase, sh
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+
+
+def commit(cwd, name, text, push_to):
+    (cwd / name).write_text(text)
+    sh(["git", "add", name], cwd)
+    sh(GIT + ["commit", "-qm", f"add {name}"], cwd)
+    sh(["git", "push", "-q", "origin", push_to], cwd)
+
+
+class DefaultGuard(HiveCase):
+    def run_line(self):
+        return [l for l in self.hc_log.read_text().splitlines() if l.startswith("run ")][-1]
+
+    def test_guard_reviews_on_gemini_neon_in_pi_by_default(self):
+        (self.bin / "pi").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "pi").chmod(0o755)
+        r = self.hive("spawn", "s1", "--role", "guard")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--model google-ai-ultra/gemini-4-neon:high", self.run_line())
+        self.assertEqual(self.state("s1")["reviewed_by"], "pi:google-ai-ultra/gemini-4-neon")
+
+    def test_a_pi_section_without_effort_keeps_high(self):
+        (self.bin / "pi").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "pi").chmod(0o755)
+        (self.main / ".hive.toml").write_text(self.TOML + '[agents.guard]\ncmd = "pi"\n'
+                                              'model = "google-ai-ultra/gemini-4-neon"\n')
+        self.assertEqual(self.hive("spawn", "s1", "--role", "guard").returncode, 0)
+        self.assertIn("--model google-ai-ultra/gemini-4-neon:high", self.run_line())
+
+    def test_a_claude_guard_section_takes_nothing_from_the_default(self):
+        (self.main / ".hive.toml").write_text(self.TOML + '[agents.guard]\ncmd = "claude"\n')
+        r = self.hive("spawn", "s1", "--role", "guard")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("exec claude", self.run_line())
+        self.assertNotIn("gemini", self.run_line())  # no Pi model leaks into Claude
+
+
+class Board(HiveCase):
+    def in_slice(self, sid):
+        return {"HIVE_MAIN": str(self.main), "HIVE_SLICE": sid, "HIVE_ROLE": "worker"}
+
+    def test_lines_are_short_and_one_per_key(self):
+        r = self.hive("board", "decision", "D-1 " + "x" * 121)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("120 characters", r.stderr)
+        self.assertEqual(self.hive("board", "decision", "D-1 notes are deleted one at a time").returncode, 0)
+        self.assertEqual(self.hive("board", "decision", "D-1 notes are deleted in bulk").returncode, 0)
+        self.assertEqual(self.hive("board", "decision", "D-2 no undo").returncode, 0)
+        self.hive("set", "s1", "status=building")
+        self.hive("board", "blocked", "waits for the API of s2", "--slice", "s1")
+        self.hive("board", "blocked", "waits for s3", "--slice", "s1")
+        self.assertEqual(self.hive("board").stdout.splitlines(),
+                         ["decision · queen · D-1 notes are deleted in bulk", "decision · queen · D-2 no undo",
+                          "blocked · s1 · waits for s3"])
+        self.assertNotEqual(self.hive("board", "merged", "x").returncode, 0)  # hive writes merged lines
+
+    def test_a_slice_sees_decisions_and_lines_on_its_own_files(self):
+        for sid in ("a", "b", "c"):
+            self.hive("set", sid, "status=building")
+        r = self.hive("board", "touches", "--files", "src/notes/*", env=self.in_slice("a"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.hive("board", "touches", "--files", "src/notes/api.py", env=self.in_slice("b"))
+        self.hive("board", "touches", "--files", "docs/x.md", env=self.in_slice("c"))
+        self.hive("board", "decision", "D-3 keep the old route")
+        seen = self.hive("board", env=self.in_slice("b")).stdout
+        self.assertIn("touches · a · changes src/notes/*", seen)
+        self.assertIn("D-3", seen)
+        self.assertNotIn("docs/x.md", seen)
+        self.assertEqual(self.state("a")["files"], ["src/notes/*"])
+        self.assertIn("docs/x.md", self.hive("board", "--all", env=self.in_slice("b")).stdout)
+
+    def test_only_the_queen_clears_it(self):
+        self.hive("board", "decision", "D-1 x")
+        self.assertNotEqual(self.hive("board", "clear", env=self.in_slice("a")).returncode, 0)
+        self.assertEqual(self.hive("board", "clear").returncode, 0)
+        self.assertIn("empty", self.hive("board").stdout)
+
+    def test_spawn_queues_a_slice_whose_files_overlap_an_open_one(self):
+        r = self.hive("spawn", "s1", "--task", "x", "--files", "src/notes/api.py,src/db.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("touches · s1 · changes src/db.py, src/notes/api.py", self.hive("board").stdout)
+        r = self.hive("spawn", "s2", "--task", "y", "--files", "src/notes/*")
+        self.assertEqual(r.returncode, 75)
+        self.assertIn("files overlap with s1 (src/notes/*)", r.stdout)
+        self.assertIn("blocked · s2 · worker: files overlap with s1", self.hive("board").stdout)
+        r = self.hive("spawn", "s3", "--task", "z", "--files", "docs/readme.md", "--force")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # once s1 is merged, s2 starts, and its blocked line goes away
+        st = self.state("s1")
+        st["status"] = "merged"
+        (self.home / "state/demo/slices/s1/state.json").write_text(json.dumps(st))
+        self.assertEqual(self.hive("spawn", "s2", "--force").returncode, 0)
+        self.assertNotIn("blocked · s2", self.hive("board").stdout)
+
+
+class FastLane(HiveCase):
+    TOML = HiveCase.TOML.replace('high_risk = ["db/*"]', 'high_risk = ["db/*"]\nui_paths = ["ui/*"]')
+    OK = {"slice": "s1", "status": "pr-open", "pr": 7, "fast": True, "open_hm": 0,
+          "reviewed_by": "pi:google-ai-ultra/gemini-4-neon", "branch": "hive/s1", "base": "main"}
+
+    def setUp(self):
+        super().setUp()
+        self.gh_log = self.tmp / "gh.log"
+        self.gh_log.write_text("")
+        self.view = self.tmp / "view.json"
+        (self.bin / "gh").write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            echo "$@" >> {self.gh_log}
+            case "$1 $2" in
+              "pr view") cat {self.view} ;;
+              "pr merge") exit 0 ;;
+            esac
+        """))
+        (self.bin / "gh").chmod(0o755)
+        self.pr_says()
+        self.put(self.OK)
+
+    def pr_says(self, files=("src/a.py",), checks=({"name": "ci", "conclusion": "SUCCESS"},),
+                mergeable="MERGEABLE"):
+        self.view.write_text(json.dumps({
+            "number": 7, "url": "https://github.com/me/demo/pull/7", "title": "s1 Notes", "state": "OPEN",
+            "isDraft": False, "mergeable": mergeable, "headRefOid": "abc123",
+            "files": [{"path": f} for f in files], "statusCheckRollup": list(checks),
+            "additions": 1, "deletions": 0, "changedFiles": len(files)}))
+
+    def put(self, st):
+        d = self.home / "state/demo/slices" / st["slice"]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "state.json").write_text(json.dumps(st))
+
+    def test_merges_a_slice_that_passes_every_check(self):
+        r = self.hive("merge", "s1", env={"HIVE_ROLE": "queen"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Merged s1 (#7): s1 Notes. Undo: hive revert s1", r.stdout)
+        self.assertIn("pr merge 7 -R me/demo --squash --match-head-commit abc123", self.gh_log.read_text())
+        st = self.state("s1")
+        self.assertEqual((st["status"], st["after_merge"]), ("merged", True))
+        self.assertIn("merged · s1 · merged #7", self.hive("board").stdout)
+
+    def test_any_failed_check_sends_it_to_the_founder(self):
+        cases = [
+            ({"files": ["ui/Form.tsx"]}, {}, "UI paths (ui/Form.tsx)"),
+            ({"files": ["db/0009.sql"]}, {}, "high-risk paths"),
+            ({"checks": [{"name": "ci", "conclusion": "FAILURE"}]}, {}, "CI is not green (ci)"),
+            ({}, {"reviewed_by": "claude"}, "no review by a second model"),
+            ({}, {"open_hm": 2}, "2 open H/M findings"),
+            ({}, {"fast": False}, "not on the fast lane"),
+            ({"mergeable": "CONFLICTING"}, {}, "merge conflicts"),
+        ]
+        for view, state, why in cases:
+            with self.subTest(why=why):
+                self.pr_says(**view)
+                self.put(self.OK | state)
+                r = self.hive("merge", "s1")
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertIn("needs the founder's sign-off", r.stdout)
+                self.assertIn(why, r.stdout)
+                st = self.state("s1")
+                self.assertFalse(st["fast"])
+                self.assertIn(why, st["fast_off"])
+        self.assertNotIn("pr merge", self.gh_log.read_text())
+
+    def test_workers_and_guards_cannot_merge(self):
+        r = self.hive("merge", "s1", env={"HIVE_ROLE": "guard", "HIVE_SLICE": "s1"})
+        self.assertNotEqual(r.returncode, 0)
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "hive merge s1"}})
+        r = self.hive("hook", "pretool", env={"HIVE_ROLE": "worker", "HIVE_SLICE": "s1"}, stdin=payload)
+        self.assertEqual(r.returncode, 2)
+        r = self.hive("hook", "pretool", env={"HIVE_ROLE": "queen"}, stdin=payload)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_report_says_how_it_merges(self):
+        out = self.hive("report", "s1").stdout
+        self.assertIn("- merge: fast lane", out)
+        self.assertIn("open H/M findings: 0 · reviewed by pi:google-ai-ultra/gemini-4-neon", out)
+
+
+class RebaseAfterMerge(HiveCase):
+    TOML = HiveCase.TOML + '[agents.guard]\ncmd = "claude"\n'
+
+    def setUp(self):
+        super().setUp()
+        (self.bin / "gh").write_text("#!/bin/sh\necho '{}'\n")
+        (self.bin / "gh").chmod(0o755)
+        self.wt = self.tmp / "wt-s2"
+        sh(["git", "worktree", "add", "-q", "-b", "hive/s2", str(self.wt), "origin/main"], self.main)
+        commit(self.wt, "s2.txt", "s2\n", "hive/s2")
+        d = self.home / "state/demo/slices"
+        for sid, st in {"s1": {"status": "merged", "after_merge": True, "pr": 1},
+                        "s2": {"status": "pr-open", "pr": 2, "branch": "hive/s2", "base": "main",
+                               "worktree": str(self.wt)}}.items():
+            (d / sid).mkdir(parents=True, exist_ok=True)
+            (d / sid / "state.json").write_text(json.dumps({"slice": sid, **st}))
+
+    def hc_text(self):
+        return self.hc_log.read_text() if self.hc_log.exists() else ""
+
+    def test_clean_rebase_is_pushed_without_an_agent(self):
+        commit(self.main, "other.txt", "from s1\n", "main")
+        r = self.hive("watch", "--once")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        files = sh(["git", "ls-tree", "-r", "--name-only", "hive/s2"], self.origin).stdout.split()
+        self.assertIn("other.txt", files)
+        self.assertNotIn("run ", self.hc_text())
+        self.assertNotIn("after_merge", self.state("s1"))
+        self.assertIn("s2: rebase after s1: clean", (self.home / "state/demo/events.log").read_text())
+
+    def test_conflict_starts_the_guard(self):
+        commit(self.main, "s2.txt", "main wrote this\n", "main")
+        r = self.hive("watch", "--once")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state("s2")["rebase"], "conflict")
+        self.assertIn("Another slice merged and the rebase on main conflicts", self.hc_text())
+        self.assertEqual(sh("git status --porcelain", self.wt).stdout.strip(), "")  # rebase aborted
+        self.assertIn("s2: the rebase on main conflicts after s1 merged",
+                      (self.home / "state/demo/queen-inbox.md").read_text())
+        r = self.hive("done", "--rebased", env={"HIVE_MAIN": str(self.main), "HIVE_SLICE": "s2", "HIVE_ROLE": "guard"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = self.state("s2")
+        self.assertEqual(st["status"], "pr-open")
+        self.assertNotIn("rebase", st)
+
+    def test_red_tests_after_the_rebase_start_the_guard(self):
+        commit(self.main, "RED", "x", "main")
+        self.hive("watch", "--once")
+        self.assertEqual(self.state("s2")["rebase"], "red")
+        self.assertIn("the tests fail after the rebase", self.hc_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

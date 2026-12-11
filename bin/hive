@@ -37,7 +37,8 @@ DEFAULTS = {
     "ports": {"env": "", "min": 20000, "max": 29900, "step": 100, "reserved": [], "probe_offsets": [0]},
     "quota": {"min_remaining": 15},
     "gate": {"max_red_stops": 5},
-    "review": {"high_risk": [], "report_extra": "", "screens_branch": "hive-screens"},
+    # high_risk and ui_paths: globs. A slice that touches either one never takes the fast lane.
+    "review": {"high_risk": [], "ui_paths": [], "report_extra": "", "screens_branch": "hive-screens"},
     "preview": {"start": "", "stop": "", "timeout": 900, "idle_hours": 48, "env": {}, "slots": []},
     "lanes": {},
     "never": [],
@@ -50,8 +51,15 @@ DEFAULTS = {
 
 AGENTS = ("claude", "pi")
 PI_EXTENSION = HIVE_ROOT / "pi" / "hive-guard.ts"
+# The guard reviews on another model family than the worker. [agents.guard] cmd = "claude"
+# turns this off; a Pi section without model or effort takes them from here.
+DEFAULT_GUARD = {"cmd": "pi", "model": "google-ai-ultra/gemini-4-neon", "effort": "high"}
 
 FINISHED = {"merged", "closed", "cleaned"}
+
+BOARD_TYPES = ("decision", "touches", "blocked", "merged")
+BOARD_MAX = 120  # characters per board line
+GREEN = ("SUCCESS", "NEUTRAL", "SKIPPED")
 
 
 # ---------------------------------------------------------------- helpers
@@ -279,11 +287,23 @@ def prompt_file(pr: Project, role: str) -> Path:
 
 # ---------------------------------------------------------------- agents
 
-def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
-    """The agent that runs `role`, and why hive fell back to Claude (None when it did not).
-    A pi agent whose sign-in is not ready (expired plan login, pilot ended) falls back to
-    claude, so a slice never waits on a login nobody is watching."""
+def role_cfg(pr: Project, role: str) -> dict:
+    """The [agents.<role>] settings. A guard runs in Pi unless its section says cmd = "claude";
+    a Pi guard takes the keys it does not set (model, effort) from DEFAULT_GUARD."""
     cfg = dict(pr.cfg["agents"].get(role) or {})
+    if role == "guard" and cfg.get("cmd", "pi") == "pi":
+        default = dict(DEFAULT_GUARD)
+        if pr.cfg["effort"].get(role):
+            default.pop("effort")  # the older [effort] section still sets it
+        return {**default, **cfg}
+    return cfg
+
+
+def agent_for(pr: Project, role: str) -> tuple[dict, str | None]:
+    """The agent that runs `role`, and why Pi is not ready (None when it is).
+    The caller decides: a guard waits for the founder (`--claude` runs it on Claude once);
+    a worker falls back to Claude."""
+    cfg = role_cfg(pr, role)
     cmd = cfg.get("cmd", "claude")
     if cmd not in AGENTS:
         die(f"agents.{role}.cmd is {cmd!r}; use one of: {', '.join(AGENTS)}")
@@ -305,7 +325,7 @@ def agent_argv(pr: Project, role: str, sid: str, agent: dict, first: str) -> lis
     """The command line that starts the role's session in its worktree."""
     prompt = prompt_file(pr, role)
     # Read from the config, not `agent`: a Pi role that fell back to Claude keeps its effort.
-    effort = (pr.cfg["agents"].get(role) or {}).get("effort") or pr.cfg["effort"].get(role)
+    effort = role_cfg(pr, role).get("effort") or pr.cfg["effort"].get(role)
     if agent["cmd"] == "pi":
         prompt.write_text(prompt.read_text().rstrip() + "\n\n" + PI_NOTE)
         model = agent["model"]
@@ -360,6 +380,286 @@ def queen_settings(pr: Project) -> dict:
         "permissions": {"deny": deny},
         "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook_cmd("pretool"), "timeout": 10}]}]},
     }
+
+
+# ---------------------------------------------------------------- files and the board
+
+def matches(files: list[str], pats: list[str]) -> list[str]:
+    return sorted({f for f in files for p in pats if fnmatch.fnmatch(f, p)})
+
+
+def globs_overlap(a: str, b: str) -> bool:
+    """True when two paths or globs can name the same file (or one is a folder of the other)."""
+    a, b = a.strip().strip("/"), b.strip().strip("/")
+    if not a or not b:
+        return False
+    if a == b or fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
+        return True
+    da, db = a.rstrip("*").rstrip("/"), b.rstrip("*").rstrip("/")
+    return bool(da and db) and (da == db or db.startswith(da + "/") or da.startswith(db + "/"))
+
+
+def files_overlap(xs: list[str], ys: list[str]) -> list[str]:
+    return sorted({x for x in xs for y in ys if globs_overlap(x, y)})
+
+
+def board_read(pr: Project) -> list[dict]:
+    f = pr.state_dir / "board.jsonl"
+    return [json.loads(l) for l in f.read_text().splitlines() if l.strip()] if f.exists() else []
+
+
+def board_key(e: dict) -> tuple:
+    # one line per slice and type; decisions are kept one per decision ID (the first word)
+    return ("decision", e["text"].split()[0]) if e["type"] == "decision" else (e["type"], e["slice"])
+
+
+def board_post(pr: Project, sid: str, kind: str, text: str, files: list[str] | None = None,
+               quiet: bool = False) -> dict:
+    """Add a line to the board, replacing the older line with the same key, and tell the
+    live sessions it concerns. Lines longer than BOARD_MAX are refused (or cut when quiet)."""
+    text = " ".join(text.split())
+    if kind not in BOARD_TYPES:
+        die(f"board types: {', '.join(BOARD_TYPES)}")
+    if not text:
+        die("a board line needs text")
+    if len(text) > BOARD_MAX:
+        if not quiet:
+            die(f"a board line has {BOARD_MAX} characters or fewer; this one has {len(text)}")
+        text = text[:BOARD_MAX - 1] + "…"
+    e = {"at": now(), "slice": sid, "type": kind, "text": text}
+    if files:
+        e["files"] = files
+    rest = [x for x in board_read(pr) if board_key(x) != board_key(e)]
+    (pr.state_dir / "board.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rest + [e]))
+    pr.log(f"board: {kind} {sid}: {text}")
+    live = live_terminals()
+    for osid, st in pr.slices().items():
+        if osid == sid or st.get("terminal") not in live or st.get("status") in FINISHED:
+            continue
+        if kind == "decision" or files_overlap(st.get("files", []), files or []):
+            notify(st["terminal"], f"[hive] board: {board_line(e)}")
+    return e
+
+
+def board_drop(pr: Project, sid: str, kind: str) -> None:
+    lines = board_read(pr)
+    keep = [e for e in lines if not (e["slice"] == sid and e["type"] == kind)]
+    if len(keep) != len(lines):
+        (pr.state_dir / "board.jsonl").write_text("".join(json.dumps(x) + "\n" for x in keep))
+
+
+def board_line(e: dict) -> str:
+    return f"{e['type']} · {e['slice']} · {e['text']}"
+
+
+def board_for(pr: Project, sid: str) -> list[dict]:
+    """What a slice needs: every decision, and the other slices' lines that touch its files."""
+    mine = pr.load(sid).get("files", [])
+    return [e for e in board_read(pr) if e["slice"] != sid
+            and (e["type"] == "decision" or files_overlap(mine, e.get("files", [])))]
+
+
+def cmd_board(args: list[str]) -> None:
+    usage = ('usage: hive board [--all] | hive board decision|touches|blocked "<text>" '
+             "[--slice S] [--files a,b] | hive board clear")
+    o, pos = parse_opts(args, {"all": False, "slice": True, "files": True})
+    pr = Project.find()
+    sid = os.environ.get("HIVE_SLICE")
+    if not pos:
+        lines = board_read(pr) if (o.get("all") or not sid) else board_for(pr, sid)
+        print("\n".join(board_line(e) for e in lines) if lines else "the board is empty")
+        return
+    if pos[0] == "clear":
+        if sid:
+            die("only the queen clears the board (at the end of a round)")
+        (pr.state_dir / "board.jsonl").write_text("")
+        pr.log("board cleared")
+        print("board cleared")
+        return
+    if pos[0] not in BOARD_TYPES or pos[0] == "merged":
+        die(usage + "\n(hive writes merged lines itself)")
+    owner = slug(o["slice"]) if o.get("slice") else (sid or "queen")
+    files = [f.strip() for f in o.get("files", "").split(",") if f.strip()]
+    if pos[0] == "touches":
+        if not files:
+            die("touches needs --files a,b (the files or globs the slice changes)")
+        st = pr.load(owner)
+        if st:
+            st["files"] = sorted(set(st.get("files", [])) | set(files))
+            pr.save(owner, st)
+            files = st["files"]
+    elif not files and pr.load(owner):
+        files = pr.load(owner).get("files", [])
+    text = " ".join(pos[1:]) or ("changes " + ", ".join(files))
+    e = board_post(pr, owner, pos[0], text, files, quiet=(pos[0] == "touches" and len(pos) == 1))
+    print(board_line(e))
+
+
+# ---------------------------------------------------------------- merges
+
+def rebase_one(pr: Project, sid: str, st: dict) -> str:
+    """Rebase an open slice on its base without an agent: `clean`, `current`, `conflict`,
+    `red` (tests fail after the rebase), `dirty` or `push-failed`."""
+    wt = Path(st.get("worktree", ""))
+    if not wt.exists():
+        return "no-worktree"
+    if git("status", "--porcelain", "--untracked-files=no", cwd=wt, check=False):
+        return "dirty"
+    base = st.get("base", pr.base)
+    run(["git", "fetch", "-q", "origin", base], cwd=wt, check=False)
+    before = git("rev-parse", "HEAD", cwd=wt)
+    if run(["git", "rebase", f"origin/{base}"], cwd=wt, check=False).returncode != 0:
+        run(["git", "rebase", "--abort"], cwd=wt, check=False)
+        return "conflict"
+    if git("rev-parse", "HEAD", cwd=wt) == before:
+        return "current"
+    test = pr.cfg["commands"].get("test")
+    if test:
+        env = dict(os.environ)
+        if st.get("port") and pr.cfg["ports"].get("env"):
+            env[pr.cfg["ports"]["env"]] = str(st["port"])
+        try:
+            res = run(test, cwd=wt, check=False, env=env, timeout=int(pr.cfg["commands"]["test_timeout"]))
+            code, out = res.returncode, (res.stdout or "") + (res.stderr or "")
+        except subprocess.TimeoutExpired:
+            code, out = 124, "(timed out)"
+        (pr.slice_dir(sid) / "test.log").write_text(out)
+        if code != 0:
+            return "red"
+    res = run(["git", "push", "-q", "--force-with-lease", "origin", f"HEAD:refs/heads/{st['branch']}"],
+              cwd=wt, check=False)
+    return "clean" if res.returncode == 0 else "push-failed"
+
+
+REBASE_NOTE = {"conflict": "the rebase on main conflicts", "red": "the tests fail after the rebase on main",
+               "dirty": "the worktree has uncommitted changes, so hive did not rebase it",
+               "push-failed": "the push after the rebase failed"}
+
+
+def after_merge(pr: Project, sid: str) -> None:
+    """Once per merged slice: rebase every open slice that no session is working on. A clean
+    rebase is pushed by this script; a conflict or red tests start the slice's guard."""
+    live = live_terminals()
+    for osid, ost in pr.slices().items():
+        if osid == sid or ost.get("status") not in ("pr-open", "reviewed") or ost.get("terminal") in live:
+            continue
+        result = rebase_one(pr, osid, ost)
+        pr.log(f"{osid}: rebase after {sid}: {result}")
+        if result in ("clean", "current", "no-worktree"):
+            continue
+        ost = pr.load(osid)
+        ost["rebase"] = result
+        pr.save(osid, ost)
+        if result in ("conflict", "red"):
+            res = run([str(Path(__file__).resolve()), "spawn", osid, "--role", "guard"], check=False,
+                      env=dict(os.environ, HIVE_MAIN=str(pr.main)))
+            started = "its guard fixes it" if res.returncode == 0 else "its guard is queued"
+        else:
+            started = "look at it"
+        notify_queen(pr, f"[hive] {osid}: {REBASE_NOTE[result]} after {sid} merged; {started}.")
+    st = pr.load(sid)
+    st.pop("after_merge", None)
+    pr.save(sid, st)
+
+
+def fast_lane_problems(pr: Project, st: dict, info: dict) -> list[str]:
+    """Why this slice may not merge without the founder's sign-off ([] = it may)."""
+    p = []
+    if not st.get("fast"):
+        p.append("it is not on the fast lane" + (f" ({st['fast_off']})" if st.get("fast_off") else ""))
+    if st.get("status") != "pr-open":
+        p.append(f"its status is {st.get('status')}, not pr-open")
+    if st.get("question") or st.get("bugs_open"):
+        p.append("a question or bug is open")
+    if not str(st.get("reviewed_by", "")).startswith("pi"):
+        p.append("no review by a second model (the guard ran on Claude)")
+    if st.get("open_hm") is None:
+        p.append("the guard did not report its open H/M findings")
+    elif int(st["open_hm"]) > 0:
+        p.append(f"{st['open_hm']} open H/M findings")
+    if not info:
+        return p + ["hive cannot read the PR"]
+    if info.get("state") != "OPEN" or info.get("isDraft"):
+        p.append("the PR is not open and ready")
+    if info.get("mergeable") == "CONFLICTING":
+        p.append("the PR has merge conflicts")
+    files = [f["path"] for f in info.get("files", [])]
+    for key, label in (("high_risk", "high-risk"), ("ui_paths", "UI")):
+        hit = matches(files, pr.cfg["review"][key])
+        if hit:
+            p.append(f"it changes {label} paths ({', '.join(hit[:3])})")
+    checks = info.get("statusCheckRollup") or []
+    if checks:
+        bad = [c.get("name") for c in checks if (c.get("conclusion") or c.get("state")) not in GREEN]
+        if bad:
+            p.append(f"CI is not green ({', '.join(str(b) for b in bad[:3])})")
+    elif not str(st.get("last_test", "")).startswith("pass"):
+        p.append("no CI checks and no green local test run")
+    return p
+
+
+def cmd_merge(args: list[str]) -> None:
+    """Queen: merge a fast-lane slice after hive's own checks. Anything else goes to the founder."""
+    if len(args) != 1:
+        die("usage: hive merge <slice>   (queen: fast-lane slices only)")
+    if os.environ.get("HIVE_ROLE") in ("worker", "guard"):
+        die("only the queen merges, and only fast-lane slices")
+    pr = Project.find()
+    sid = slug(args[0])
+    st = pr.load(sid)
+    if not st.get("pr"):
+        die(f"{sid} has no PR")
+    info = pr_view(pr.repo_slug(), st["pr"])
+    problems = fast_lane_problems(pr, st, info)
+    if problems:
+        st["fast"] = False
+        st["fast_off"] = "; ".join(problems)
+        pr.save(sid, st)
+        print(f"{sid} needs the founder's sign-off: {st['fast_off']}. Give the founder the full report.")
+        sys.exit(3)
+    # --match-head-commit: merge the head hive just checked, not a commit pushed since
+    head = ["--match-head-commit", info["headRefOid"]] if info.get("headRefOid") else []
+    res = run(["gh", "pr", "merge", str(st["pr"]), "-R", pr.repo_slug(), "--squash", *head], check=False)
+    if res.returncode != 0:
+        die(f"the merge of #{st['pr']} failed: {(res.stderr or res.stdout).strip()}")
+    st.update({"status": "merged", "merged_at": now(), "merged_by": "hive merge", "after_merge": True})
+    pr.save(sid, st)
+    board_post(pr, sid, "merged", f"merged #{st['pr']}", st.get("files"), quiet=True)
+    preview_stop(pr, sid)
+    pr.log(f"{sid}: fast-lane merge of #{st['pr']}")
+    print(f"Merged {sid} (#{st['pr']}): {info.get('title', '')}. Undo: hive revert {sid}")
+    print(f"Next: hive cleanup {sid}, then spawn what waited for it. The watcher rebases the open slices.")
+
+
+def cmd_revert(args: list[str]) -> None:
+    """Open a PR that reverts a merged slice. The founder merges it."""
+    if len(args) != 1:
+        die("usage: hive revert <slice>")
+    if os.environ.get("HIVE_ROLE") in ("worker", "guard"):
+        die("only the queen or the founder reverts a slice")
+    pr = Project.find()
+    sid = slug(args[0])
+    st = pr.load(sid)
+    if st.get("status") not in ("merged", "cleaned") or not st.get("pr"):
+        die(f"{sid} is not merged")
+    info = pr_view(pr.repo_slug(), st["pr"])
+    oid = (info.get("mergeCommit") or {}).get("oid")
+    if not oid:
+        die(f"cannot find the merge commit of #{st['pr']}")
+    base = st.get("base", pr.base)
+    branch = f"{pr.prefix}revert-{sid}"
+    wt = pr.wt_root / f"revert-{sid}"
+    git("fetch", "-q", "origin", base, cwd=pr.main)
+    git("worktree", "add", "-q", "-b", branch, str(wt), f"origin/{base}", cwd=pr.main)
+    try:
+        git("revert", "--no-edit", oid, cwd=wt)
+        git("push", "-q", "-u", "origin", branch, cwd=wt)
+        url = run(["gh", "pr", "create", "-R", pr.repo_slug(), "--base", base, "--head", branch,
+                   "--title", f"Revert {sid}", "--body", f"Reverts #{st['pr']} ({sid})."], cwd=wt).stdout.strip()
+    finally:
+        git("worktree", "remove", "--force", str(wt), cwd=pr.main, check=False)
+    pr.log(f"{sid}: revert PR {url}")
+    print(f"Revert PR for {sid}: {url}. Merge it on GitHub to undo the slice.")
 
 
 # ---------------------------------------------------------------- commands
@@ -473,10 +773,12 @@ def parse_opts(args: list[str], spec: dict[str, bool]) -> tuple[dict, list[str]]
 
 def cmd_spawn(args: list[str]) -> None:
     o, pos = parse_opts(args, {"role": True, "task": True, "task-file": True, "base": True,
-                               "after": True, "lane": True, "force": False})
+                               "after": True, "lane": True, "force": False, "files": True,
+                               "fast": False, "full": False, "claude": False})
     if len(pos) != 1:
         die("usage: hive spawn <slice> [--role worker|guard] [--task-file F | --task TEXT] "
-            "[--after S1,S2] [--lane NAME] [--base BRANCH] [--force]")
+            "[--files a,b] [--fast | --full] [--after S1,S2] [--lane NAME] [--base BRANCH] "
+            "[--claude] [--force]")
     pr = Project.find()
     sid = slug(pos[0])
     role = o.get("role", "worker")
@@ -489,6 +791,11 @@ def cmd_spawn(args: list[str]) -> None:
         st["after"] = [slug(x) for x in o["after"].split(",") if x.strip()]
     if "lane" in o:
         st["lane"] = o["lane"]
+    if "files" in o:
+        st["files"] = sorted({f.strip() for f in o["files"].split(",") if f.strip()})
+    if o.get("fast") or o.get("full"):
+        st["fast"] = bool(o.get("fast"))
+        st.pop("fast_off", None)
     st.setdefault("base", o.get("base", pr.base))
     st.setdefault("branch", f"{pr.prefix}{sid}")
     st.setdefault("worktree", str(pr.wt_root / sid))
@@ -508,6 +815,7 @@ def cmd_spawn(args: list[str]) -> None:
         st["status"] = "queued"
         st["queued_reason"] = reason
         pr.save(sid, st)
+        board_post(pr, sid, "blocked", f"{role}: {reason}", st.get("files"), quiet=True)
         print(f"queued: {sid} ({reason})")
         sys.exit(EXIT_QUEUED)
 
@@ -521,12 +829,30 @@ def cmd_spawn(args: list[str]) -> None:
         busy = [k for k, v in others.items() if v.get("lane") == lane and v.get("status") not in FINISHED | {"queued"}]
         if busy and not o.get("force"):
             queue(f"lane {lane} is busy with {', '.join(busy)}")
+    # files: a new worker never builds in parallel with an open slice that changes the same files
+    if role == "worker" and not st.get("terminal") and st.get("files") and not o.get("force"):
+        for k, v in others.items():
+            if v.get("status") in FINISHED | {"queued", "planned"}:
+                continue
+            both = files_overlap(st["files"], v.get("files", []))
+            if both:
+                queue(f"files overlap with {k} ({', '.join(both[:3])})")
     # capacity
     cap_key = "cap" if role == "worker" else "guard_cap"
     running = [k for k, v in others.items() if v.get("role") == role and v.get("terminal") in live]
     if len(running) >= int(pr.cfg["project"][cap_key]) and not o.get("force"):
         queue(f"{len(running)} {role}s already running ({', '.join(running)})")
     agent, fallback = agent_for(pr, role)
+    if role == "guard" and o.get("claude"):
+        # the founder chose a Claude review for this slice once; it loses the fast lane
+        agent, fallback = {"cmd": "claude"}, None
+        if st.get("fast"):
+            st["fast"], st["fast_off"] = False, "reviewed on Claude"
+    elif role == "guard" and fallback:
+        notify_queen(pr, f"[hive] {sid}: the guard waits. Pi is not ready: {fallback}. Ask the founder to "
+                         f"sign in (`pi`, then `/login`), or to reply `{sid} claude` "
+                         f"(review on Claude once, no fast lane).")
+        queue(f"guard waits for a Pi login ({fallback})")
     # quota (Claude usage only: a session on another agent does not spend it)
     left = quota_remaining() if agent["cmd"] == "claude" else None
     floor = int(pr.cfg["quota"]["min_remaining"])
@@ -572,6 +898,11 @@ def cmd_spawn(args: list[str]) -> None:
     elif role == "worker":
         first = (f"hive worker for slice {sid}. Your brief is {sd / 'brief.md'}; read it and build the slice. "
                  f"Branch {st['branch']}, base origin/{st['base']}.")
+    elif st.get("rebase") in REBASE_NOTE:
+        first = (f"hive guard for slice {sid}. Another slice merged and {REBASE_NOTE[st['rebase']]}. "
+                 f"Rebase onto origin/{st['base']}, resolve it (`hive ask` if a conflict needs a decision), "
+                 f"make the full check green, push with --force-with-lease, then run `hive done --rebased`. "
+                 f"Update the PR body only if what the founder sees changed. Brief: {sd / 'brief.md'}.")
     else:
         first = (f"hive guard for slice {sid}. Review the range origin/{st['base']}...HEAD with /rev, "
                  f"then push this branch and open its PR as your instructions say. Brief: {sd / 'brief.md'}. "
@@ -601,8 +932,13 @@ def cmd_spawn(args: list[str]) -> None:
     addr = json.loads(res.stdout).get("address")
     st.update({"role": role, "terminal": addr, "status": "building" if role == "worker" else "reviewing",
                "started_at": now(), "agent": agent["cmd"]})
+    if role == "guard":
+        st["reviewed_by"] = f"pi:{agent['model']}" if agent["cmd"] == "pi" else "claude"
     st.pop("queued_reason", None)
     pr.save(sid, st)
+    board_drop(pr, sid, "blocked")  # it runs now
+    if role == "worker" and st.get("files"):
+        board_post(pr, sid, "touches", "changes " + ", ".join(st["files"]), st["files"], quiet=True)
     print(json.dumps({"slice": sid, "role": role, "agent": agent["cmd"], "terminal": addr,
                       "branch": st["branch"], "worktree": str(wt), "port": port}))
 
@@ -642,7 +978,8 @@ def cmd_ask(args: list[str]) -> None:
         fh.write(f"## {now()} ({st.get('role')})\n\n{q}\n\n")
     st["question"] = q
     pr.save(sid, st)
-    sent = notify_queen(pr, f"[hive] question from {sid}: {q}")
+    # only a pointer goes into the queen's tab; she reads the file and gives the founder a summary
+    sent = notify_queen(pr, f"[hive] question from {sid} → {pr.slice_dir(sid) / 'question.md'}")
     print("question recorded" + ("; the queen has it" if sent else "; the queen is not reachable, it waits in her `hive inbox`")
           + ". Carry on with work the answer does not block; stop when nothing is left.")
 
@@ -671,14 +1008,31 @@ def cmd_answer(args: list[str]) -> None:
 
 
 def cmd_done(args: list[str]) -> None:
-    o, _ = parse_opts(args, {"summary": True, "report": True, "pr": True, "red": False})
+    o, _ = parse_opts(args, {"summary": True, "report": True, "pr": True, "red": False,
+                             "open-hm": True, "rebased": False})
     pr = Project.find()
     sid, st = current_slice(pr)
     sd = pr.slice_dir(sid)
+    if o.get("rebased"):
+        # a guard that only fixed a rebase after another merge: the review and reports stand
+        if st.get("role") != "guard":
+            die("--rebased is for a guard that fixed a rebase")
+        st.pop("rebase", None)
+        st["status"] = "pr-open" if st.get("pr") else "reviewed"
+        st["done_at"] = now()
+        pr.save(sid, st)
+        notify_queen(pr, f"[hive] {sid}: rebased on main and green again (guard finished)")
+        print(f"{sid} is {st['status']}; end your turn now")
+        return
     if (sd / "question.md").exists() and st.get("role") == "worker" and not o.get("red"):
         print("note: a question is still open; the queen relays it before the guard starts")
-    if st.get("role") == "guard" and ("report" not in o or "summary" not in o):
-        die("the guard finishes with --summary <short report> --report <full PR body> --pr <number or url>")
+    if st.get("role") == "guard" and ("report" not in o or "summary" not in o or "open-hm" not in o):
+        die("the guard finishes with --summary <short report> --report <full PR body> --pr <number or url> "
+            "--open-hm <number of H and M findings not fixed>")
+    if "open-hm" in o:
+        if not o["open-hm"].isdigit():
+            die("--open-hm is a number: the H and M findings that are not fixed")
+        st["open_hm"] = int(o["open-hm"])
     if st.get("role") != "guard" and not o.get("red") and "summary" not in o:
         die("the worker finishes with --summary <file>: What you can do now, Try it, What you can't click")
     if "summary" in o:
@@ -701,7 +1055,8 @@ def cmd_done(args: list[str]) -> None:
 
 def pr_view(repo: str, number) -> dict:
     res = run(["gh", "pr", "view", str(number), "-R", repo, "--json",
-               "number,url,state,mergedAt,isDraft,additions,deletions,changedFiles,files,statusCheckRollup,headRefName"],
+               "number,url,title,state,mergedAt,isDraft,additions,deletions,changedFiles,files,"
+               "statusCheckRollup,headRefName,headRefOid,mergeable,mergeCommit"],
               check=False)
     return json.loads(res.stdout) if res.returncode == 0 else {}
 
@@ -720,6 +1075,7 @@ def cmd_status(args: list[str]) -> None:
             "session": f"{st.get('terminal')}:{tstat}" if t else "-",
             "pr": st.get("pr") or "-", "after": ",".join(st.get("after", [])) or "-",
             "lane": st.get("lane") or "-", "question": "yes" if st.get("question") else "-",
+            "merge": {True: "fast", False: "full"}.get(st.get("fast"), "-"),
             "preview": (st.get("preview") or {}).get("url", "-"),
             "note": st.get("queued_reason", ""),
         })
@@ -740,7 +1096,7 @@ def cmd_status(args: list[str]) -> None:
     if not rows:
         print("no slices yet")
         return
-    cols = ["slice", "status", "role", "session", "pr", "preview", "after", "lane", "question", "note"]
+    cols = ["slice", "status", "role", "session", "pr", "merge", "preview", "after", "lane", "question", "note"]
     widths = {c: max(len(c), *(len(str(r[c])) for r in rows)) for c in cols}
     print("  ".join(c.ljust(widths[c]) for c in cols))
     for r in rows:
@@ -768,15 +1124,20 @@ def cmd_report(args: list[str]) -> None:
         out += [f"- PR: {info['url']} ({info['state']}{', draft' if info.get('isDraft') else ''})",
                 f"- size: {info['changedFiles']} files, +{info['additions']} −{info['deletions']}",
                 f"- CI: {len(checks)} checks; failing: {', '.join(bad) or 'none'}; running: {', '.join(pending) or 'none'}"]
-    risky = sorted({f for f in files for pat in pr.cfg["review"]["high_risk"] if fnmatch.fnmatch(f, pat)})
+    risky = matches(files, pr.cfg["review"]["high_risk"])
     out.append("- high-risk paths (your review required): " + (", ".join(risky) if risky else "none"))
+    if st.get("fast") is not None or st.get("fast_off"):
+        out.append("- merge: " + ("fast lane (the queen merges after hive's checks)" if st.get("fast")
+                                  else "your sign-off" + (f" ({st['fast_off']})" if st.get("fast_off") else "")))
+    if "open_hm" in st:
+        out.append(f"- open H/M findings: {st['open_hm']} · reviewed by {st.get('reviewed_by', '?')}")
     out.append(f"- last local test run: {st.get('last_test', 'never')}")
     pv = st.get("preview")
     out.append(f"- preview: {pv['url']} (slot {pv['slot']})" if pv else "- preview: not running")
     if st.get("bugs"):
         out.append(f"- bugs you reported: {st['bugs']} ({'open' if st.get('bugs_open') else 'fixed, check again'})")
     if st.get("question"):
-        out.append(f"- OPEN QUESTION: {st['question']}")
+        out.append(f"- OPEN QUESTION: {sd / 'question.md'}")
     if (sd / "summary.md").exists():
         out += ["", (sd / "summary.md").read_text().strip()]
     if (sd / "report.md").exists():
@@ -802,6 +1163,9 @@ def cmd_watch(args: list[str]) -> None:
                 print(msg, flush=True)
                 notify_queen(pr, msg)
             st = pr.load(sid)
+            if st.get("after_merge"):
+                after_merge(pr, sid)  # a merge by `hive merge`, or one the last loop did not finish
+                continue
             if not st.get("pr") or st.get("status") in FINISHED:
                 continue
             info = pr_view(repo, st["pr"])
@@ -809,7 +1173,9 @@ def cmd_watch(args: list[str]) -> None:
             if state == "MERGED":
                 st["status"] = "merged"
                 st["merged_at"] = info.get("mergedAt")
+                st["after_merge"] = True
                 pr.save(sid, st)
+                board_post(pr, sid, "merged", f"merged #{st['pr']}", st.get("files"), quiet=True)
                 msg = f"[hive] merged: {sid} (#{st['pr']}). Clean it up and start what waited for it."
             elif state == "CLOSED":
                 st["status"] = "closed"
@@ -821,6 +1187,8 @@ def cmd_watch(args: list[str]) -> None:
                 preview_stop(pr, sid)
             print(msg, flush=True)
             notify_queen(pr, msg)
+            if state == "MERGED":
+                after_merge(pr, sid)
         if o.get("once"):
             return
         time.sleep(interval)
@@ -1135,6 +1503,8 @@ def hook_pretool() -> None:
     for pat, why in GENERIC_NEVER + project_never:
         if why and re.search(pat, cmd):
             problems.append(why)
+    if os.environ.get("HIVE_ROLE") in ("worker", "guard") and re.search(r"\bhive\s+(merge|revert)\b", cmd):
+        problems.append("only the queen merges or reverts a slice")
     for seg in split_segments(cmd):
         for check in (check_gh_api(seg), check_push(seg, own)):
             if check:
@@ -1223,11 +1593,19 @@ HELP = """hive: queen + workers + guard on Herdr
   hive init                  write a .hive.toml template into this repo
   hive status [--json]       slices, sessions, PRs, open questions, usage left
   hive spawn <slice> ...     start a worker (or --role guard) in the slice's worktree
+                             (--files a,b: what it changes; --fast | --full: how it merges;
+                              --claude: run this guard on Claude once, no fast lane)
   hive set <slice> k=v ...   plan or correct a slice's state (after=a,b lane=x status=planned)
   hive ask "<question>"      worker/guard: send a question to the founder through the queen
   hive answer <slice> "<a>"  queen: send the founder's answer to the slice's session
+  hive board [--all]         the board lines for this slice (decisions, overlapping files)
+  hive board decision|touches|blocked "<text>" [--slice S] [--files a,b]   post a line
+  hive board clear           queen: empty the board at the end of a round
   hive done --summary F      worker: finished (or --red: gave up)
-  hive done --summary F --report F --pr N   guard: short report, full PR body, PR number
+  hive done --summary F --report F --pr N --open-hm N   guard: reports, PR, open H/M findings
+  hive done --rebased        guard: fixed a rebase after another slice merged
+  hive merge <slice>         queen: squash-merge a fast-lane slice after hive's checks
+  hive revert <slice>        open a PR that reverts a merged slice
   hive report <slice>        the short report for the founder: preview, Try it, review in short
   hive preview start [<s>]   start (or restart) the slice's preview on a free slot
   hive preview stop <s> | list
@@ -1257,6 +1635,7 @@ def main() -> None:
         "answer": cmd_answer, "done": cmd_done, "status": cmd_status, "report": cmd_report,
         "watch": cmd_watch, "cleanup": cmd_cleanup, "quota": cmd_quota, "config": cmd_config,
         "preview": cmd_preview, "screens": cmd_screens, "bug": cmd_bug, "inbox": cmd_inbox,
+        "board": cmd_board, "merge": cmd_merge, "revert": cmd_revert,
     }
     if cmd in ("help", "-h", "--help"):
         print(HELP)
