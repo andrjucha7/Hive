@@ -9,10 +9,12 @@ cap = 3                  # workers at once
 guard_cap = 2            # guards at once
 # model = "opus"         # leave unset to use your Claude default
 
-# Run a role in another agent (best in ~/.hive/projects/<name>.toml; see the README):
+# The guard reviews in Pi on google-ai-ultra/gemini-4-neon (effort high). A Pi section
+# without model or effort keeps those (best in ~/.hive/projects/<name>.toml; see the
+# README). Without Pi, review on Claude:
 # [agents.guard]
-# cmd = "pi"
-# model = "google-ai-ultra/gemini-4-carbon"
+# cmd = "claude"
+# effort = "high"       # claude --effort, or the model's :<level> in pi
 
 [commands]
 setup = ""               # run once in a new worktree before the worker starts
@@ -35,7 +37,8 @@ min_remaining = 15       # spawns queue when less Claude usage than this (%) is 
 max_red_stops = 5        # after this many red test runs in a row, let the session stop
 
 [review]
-high_risk = []           # globs; the report flags PRs that touch them
+high_risk = []           # globs; the report flags PRs that touch them; never on the fast lane
+ui_paths = []            # globs for UI code; a slice that touches them never takes the fast lane
 screens_branch = "hive-screens"  # `hive screens` keeps PR screenshots on this branch, not in main
 
 secret_paths = []        # files no session may read

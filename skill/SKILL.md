@@ -44,5 +44,5 @@ If this conversation already holds the plan for the round (slices, briefs, decis
 
 ## Rules
 
-- Never merge, push or change GitHub settings for hive work. The user merges.
+- Never merge, push or change GitHub settings for hive work. The user merges full-lane slices; only the queen merges fast-lane slices, with `hive merge`.
 - Keep project specifics in the project's config, never in hive itself.
