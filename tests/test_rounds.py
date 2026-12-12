@@ -237,5 +237,21 @@ class RebaseAfterMerge(HiveCase):
         self.assertIn("the tests fail after the rebase", self.hc_text())
 
 
+
+
+class WatcherPath(HiveCase):
+    def test_no_hc_on_path_is_not_a_crash(self):
+        r = self.hive("board", "decision", "D-1 notes are deleted one at a time", env={"PATH": "/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_the_watcher_gets_the_queens_path(self):
+        r = self.hive("queen", "--here", env={"HC_TERMINAL_ID": "t5"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        run = [l for l in self.hc_log.read_text().splitlines() if l.startswith("run ")][-1]
+        self.assertIn(f"PATH={self.bin}:", run)
+        self.assertIn(" watch", run)
+
+
 if __name__ == "__main__":
     unittest.main()

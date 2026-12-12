@@ -187,7 +187,12 @@ class Project:
 # ---------------------------------------------------------------- herdr
 
 def hc(*args, check=True) -> subprocess.CompletedProcess:
-    return run(["hc", *args], check=check)
+    try:
+        return run(["hc", *args], check=check)
+    except FileNotFoundError:  # hc not on PATH: no live terminals, never a crash
+        if check:
+            die("hc (Herdr) is not on PATH")
+        return subprocess.CompletedProcess(["hc", *args], 127, "", "hc is not on PATH")
 
 
 def live_terminals() -> dict[str, dict]:
@@ -673,7 +678,8 @@ def ensure_watcher(pr: Project) -> str | None:
             return t["address"]
     res = hc("run", "--bg", "--json", "--name", f"{pr.name[:20]}-watch", "--cwd", str(pr.main),
              "--no-parent", "--label", f"hive.project={pr.name}", "--label", "hive.role=watch",
-             "env", f"HIVE_MAIN={pr.main}", str(Path(__file__).resolve()), "watch", check=False)
+             "env", f"HIVE_MAIN={pr.main}", f"PATH={os.environ.get('PATH', '')}",  # Herdr's own PATH may lack hc, claude, pi
+             str(Path(__file__).resolve()), "watch", check=False)
     if res.returncode != 0:
         print(f"hive: could not start the watcher: {res.stderr.strip()}", file=sys.stderr)
         return None
